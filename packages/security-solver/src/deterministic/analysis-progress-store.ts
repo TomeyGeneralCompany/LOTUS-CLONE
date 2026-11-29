@@ -501,13 +501,28 @@ export class AnalysisProgressStore {
     // One verifier transcript may discharge more than one lead/property only
     // when the exact source-identified experiment and witnesses match.
     const wasScheduled=record.experimentIds.includes(experimentId);
-    const existing=record.properties.find(p=>p.id===propertyId);
+    const nextWitnesses=[...new Set(witnesses)].sort();
+    let targetPropertyId=propertyId;
+    let existing=record.properties.find(p=>p.id===targetPropertyId);
     if(existing){
       const priorWitnesses=[...new Set(existing.sourceWitnesses)].sort();
-      const nextWitnesses=[...new Set(witnesses)].sort();
-      if(!priorWitnesses.length||JSON.stringify(priorWitnesses)!==JSON.stringify(nextWitnesses))
-        throw new Error("REPAIR_PROPERTY_ID_CONFLICT: "+propertyId+
-          ":lead="+leadId+":witnesses_mismatch");
+      if(!priorWitnesses.length||JSON.stringify(priorWitnesses)!==JSON.stringify(nextWitnesses)){
+        // A legacy or merged property may already own this stable ID with a
+        // different witness set. Keep both source-bound claims instead of
+        // aborting the full bounty run or letting one witness set overwrite
+        // the other. The alias is deterministic for this original ID + witness
+        // set, so future attempts reconcile to the same property record.
+        targetPropertyId=createHash("sha256").update(JSON.stringify([
+          "repair-property-witness-alias-v1",propertyId,nextWitnesses])).digest("hex");
+        existing=record.properties.find(p=>p.id===targetPropertyId);
+        if(existing){
+          const aliasWitnesses=[...new Set(existing.sourceWitnesses)].sort();
+          if(JSON.stringify(aliasWitnesses)!==JSON.stringify(nextWitnesses))
+            throw new Error("REPAIR_PROPERTY_ALIAS_CONFLICT: "+targetPropertyId+
+              ":lead="+leadId+":witnesses_mismatch");
+        }
+      }
+    }
       if(existing.experimentIds.includes(experimentId)){
         if(!wasScheduled)record.experimentIds.push(experimentId);
         return;
