@@ -501,26 +501,52 @@ export class AnalysisProgressStore {
     // One verifier transcript may discharge more than one lead/property only
     // when the exact source-identified experiment and witnesses match.
     const wasScheduled=record.experimentIds.includes(experimentId);
-    if(!wasScheduled)record.experimentIds.push(experimentId);
     const existing=record.properties.find(p=>p.id===propertyId);
     if(existing){
-      if(existing.experimentIds.includes(experimentId))return;
+      if(existing.experimentIds.includes(experimentId)){
+        if(!wasScheduled)record.experimentIds.push(experimentId);
+        return;
+      }
+      const priorWitnesses=[...new Set(existing.sourceWitnesses)].sort();
+      const nextWitnesses=[...new Set(witnesses)].sort();
+      if(!priorWitnesses.length||JSON.stringify(priorWitnesses)!==JSON.stringify(nextWitnesses))
+        throw new Error("REPAIR_PROPERTY_ID_CONFLICT: "+propertyId+
+          ":lead="+leadId+":witnesses_mismatch");
       const inconclusive=(record.inconclusiveAttempts||[]).filter(a=>
         existing.experimentIds.includes(a.experimentId)&&!a.replacedBy);
-      if(existing.state!=="prerequisites_pending"||!inconclusive.length||
-        !existing.unresolvedPrerequisites.some(x=>/^experiment_/.test(x)))
-        throw new Error("REPAIR_PROPERTY_ID_CONFLICT: "+propertyId);
-      // Retain every old attempt in durable history; only a new sourced
-      // experiment may replace its active obligation. No outcome is presumed.
-      for(const attempt of inconclusive)attempt.replacedBy=experimentId;
-      existing.experimentIds=[experimentId];
-      existing.sourceWitnesses=[...new Set(witnesses)];
-      existing.unresolvedPrerequisites=existing.unresolvedPrerequisites
-        .filter(x=>!/^experiment_/.test(x));
-      existing.state=existing.unresolvedPrerequisites.length?
-        "prerequisites_pending":"test_constructed";
-      record.lifecycle=existing.unresolvedPrerequisites.length?
-        "dependencies_pending":"experiment_pending";
+      if(existing.state==="prerequisites_pending"&&inconclusive.length&&
+        existing.unresolvedPrerequisites.some(x=>/^experiment_/.test(x))){
+        // Retain every old attempt in durable history; only a new sourced
+        // experiment may replace its active obligation. No outcome is presumed.
+        for(const attempt of inconclusive)attempt.replacedBy=experimentId;
+        existing.experimentIds=[experimentId];
+        existing.sourceWitnesses=[...new Set(witnesses)];
+        existing.unresolvedPrerequisites=existing.unresolvedPrerequisites
+          .filter(x=>!/^experiment_/.test(x));
+        existing.state=existing.unresolvedPrerequisites.length?
+          "prerequisites_pending":"test_constructed";
+        if(!wasScheduled)record.experimentIds.push(experimentId);
+        record.lifecycle=existing.unresolvedPrerequisites.length?
+          "dependencies_pending":"experiment_pending";
+        return;
+      }
+      // A stable source-property ID may be exercised by more than one distinct
+      // executable plan (for example, separate acquired fixture alternatives).
+      // Treat those as attempts for the same property only when the full source
+      // witness set is identical. Each experiment remains independently
+      // evidence-gated by isConclusive(); one transcript cannot discharge the
+      // other experiment IDs.
+      existing.experimentIds.push(experimentId);
+      if(!wasScheduled)record.experimentIds.push(experimentId);
+      if(existing.unresolvedPrerequisites.length){
+        existing.state="prerequisites_pending";
+      }else{
+        existing.state=existing.experimentIds.every(id=>this.hasValidEvidence(record,id))&&
+          this.hasValidWitnesses(record,existing.sourceWitnesses)?
+          "test_completed":"test_constructed";
+      }
+      record.lifecycle=this.isConclusive(record)?"experiment_completed":
+        existing.state==="prerequisites_pending"?"dependencies_pending":"experiment_pending";
       return;
     }
     // Only a missing-property/missing-observable refusal may be superseded
@@ -543,6 +569,7 @@ export class AnalysisProgressStore {
       (x.result==="observed"||x.result==="not_observed"));
     record.properties.push({id:propertyId,state:evidence?"test_completed":"test_constructed",
       sourceWitnesses:witnesses,unresolvedPrerequisites:[],experimentIds:[experimentId]});
+    if(!wasScheduled)record.experimentIds.push(experimentId);
     const successful=new Set(record.properties.filter(p=>p.state==="test_completed").map(p=>p.id));
     record.properties=record.properties.filter(p=>!(p.supersededBy&&successful.has(p.supersededBy)));
     this.pruneSubsumedWitnesslessProperties(record);
