@@ -503,15 +503,15 @@ export class AnalysisProgressStore {
     const wasScheduled=record.experimentIds.includes(experimentId);
     const existing=record.properties.find(p=>p.id===propertyId);
     if(existing){
-      if(existing.experimentIds.includes(experimentId)){
-        if(!wasScheduled)record.experimentIds.push(experimentId);
-        return;
-      }
       const priorWitnesses=[...new Set(existing.sourceWitnesses)].sort();
       const nextWitnesses=[...new Set(witnesses)].sort();
       if(!priorWitnesses.length||JSON.stringify(priorWitnesses)!==JSON.stringify(nextWitnesses))
         throw new Error("REPAIR_PROPERTY_ID_CONFLICT: "+propertyId+
           ":lead="+leadId+":witnesses_mismatch");
+      if(existing.experimentIds.includes(experimentId)){
+        if(!wasScheduled)record.experimentIds.push(experimentId);
+        return;
+      }
       const inconclusive=(record.inconclusiveAttempts||[]).filter(a=>
         existing.experimentIds.includes(a.experimentId)&&!a.replacedBy);
       if(existing.state==="prerequisites_pending"&&inconclusive.length&&
