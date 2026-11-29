@@ -575,14 +575,14 @@ export class AnalysisProgressStore {
         reason==="source_grounded_falsifier_missing"||
         (resolvedAbstractFixture&&/UNKNOWN_ASSERTION\(missing_fixture\)/.test(reason)&&
           /abstract and cannot be instantiated directly/.test(reason))))
-      p.supersededBy=propertyId;
+      p.supersededBy=targetPropertyId;
     record.properties=record.properties.filter(p=>!p.id.endsWith(":needs_property"));
     const evidence=(record.experimentEvidence||[]).find(x=>x.experimentId===experimentId&&
       x.leadId===record.id&&x.sourceCommit===record.sourceCommit&&
       x.sourceSha256===record.sourceSha256&&
       /^[a-f0-9]{64}$/.test(x.verifierDigest)&&
       (x.result==="observed"||x.result==="not_observed"));
-    record.properties.push({id:propertyId,state:evidence?"test_completed":"test_constructed",
+    record.properties.push({id:targetPropertyId,state:evidence?"test_completed":"test_constructed",
       sourceWitnesses:witnesses,unresolvedPrerequisites:[],experimentIds:[experimentId]});
     if(!wasScheduled)record.experimentIds.push(experimentId);
     const successful=new Set(record.properties.filter(p=>p.state==="test_completed").map(p=>p.id));
