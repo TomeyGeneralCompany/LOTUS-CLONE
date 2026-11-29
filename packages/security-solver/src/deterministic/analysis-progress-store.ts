@@ -523,6 +523,7 @@ export class AnalysisProgressStore {
         }
       }
     }
+    if(existing){
       if(existing.experimentIds.includes(experimentId)){
         if(!wasScheduled)record.experimentIds.push(experimentId);
         return;
