@@ -8,6 +8,21 @@ import {
   type BountyProgress
 } from './one-bounty-progress';
 
+import {selectCurrentBountyLog} from './one-bounty-progress';
+
+const oldHunt={name:'local-hunt-old123.log',path:'/logs/local-hunt-old123.log',modifiedAt:900};
+const activeHunt={name:'local-hunt-a1b2c3.log',path:'/logs/local-hunt-a1b2c3.log',modifiedAt:1_100};
+assert.equal(selectCurrentBountyLog([oldHunt], 'hunting', 1_000),null,
+  'A historical hunt log must not be selected for a new one-bounty run');
+assert.equal(selectCurrentBountyLog([oldHunt,activeHunt], 'hunting', 1_000),activeHunt.path,
+  'The watchdog must switch to the active run log when it is created');
+const newerHunt={...activeHunt,name:'local-hunt-d4e5f6.log',path:'/logs/local-hunt-d4e5f6.log',modifiedAt:1_200};
+assert.equal(selectCurrentBountyLog([oldHunt,activeHunt,newerHunt], 'hunting', 1_000),newerHunt.path,
+  'The watchdog must follow the newest active hunt log');
+const reviewLog={name:'local-review-a1b2c3.log',path:'/logs/local-review-a1b2c3.log',modifiedAt:1_300};
+assert.equal(selectCurrentBountyLog([activeHunt,reviewLog], 'reviewing', 1_000),reviewLog.path,
+  'Review stage must watch the review log, not the hunt log');
+
 const start:BountyProgress={lastActivityAt:0,logPath:null,logBytes:0,stage:'starting'};
 const quiet=advanceBountyProgress(start,120_000,{});
 assert.equal(quiet.lastActivityAt,0,'A periodic polling tick is not progress');
@@ -22,6 +37,9 @@ assert.equal(unchanged.lastActivityAt,35*60_000,'Repeated check is not evidence 
 assert.equal(idleBountyExpired(unchanged,70*60_000,35),true);
 const review=advanceBountyProgress(generating,65*60_000,{logPath:'/logs/local-review-1.log',logBytes:10,stage:'reviewing'});
 assert.equal(review.lastActivityAt,65*60_000,'Transition to review is progress');
+const noRunLog=advanceBountyProgress(review,66*60_000,{logPath:null,stage:'reviewing'});
+assert.equal(noRunLog.logPath,null,'A missing current-stage log clears the previous stage log');
+assert.equal(noRunLog.lastActivityAt,66*60_000,'Log-stage change resets the activity baseline');
 
 // Telemetry extraction and formatting checks
 const chunk1=[
