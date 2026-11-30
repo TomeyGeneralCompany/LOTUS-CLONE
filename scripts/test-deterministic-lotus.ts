@@ -877,6 +877,13 @@ contract PrivateVault {
     // Duplicate suppression: once BOTH legacyExp and conservationExp are in existingExperimentIds,
     // driver must NOT re-propose a duplicate discover_experiment.
     existingIds.add(conservationExp!.id);
+    // The accepted hypothesis can be worded differently while yielding the
+    // exact same EVM sequence. It is still one execution and must be deduped.
+    existingIds.add(JSON.stringify([
+      conservationExp!.path,
+      conservationExp!.selector,
+      conservationExp!.sequence,
+    ]));
     const dupCheckAction = driveDeterministicAuditTurn({
       stage: "ANALYZE",
       analyzeModelPending: true,
@@ -895,6 +902,26 @@ contract PrivateVault {
       enableSpecializedEscalation: false,
     });
     assert.notEqual(dupCheckAction.action, "discover_experiment", "Already-queued experiment must not be re-proposed as duplicate");
+
+    const executionOnlyIds=new Set<string>([JSON.stringify([
+      vaultPath,
+      "BuggyAccountingVault.withdraw",
+      generatedBuggySequence,
+    ])]);
+    const wordingOnlyDuplicate=driveDeterministicAuditTurn({
+      stage:"ANALYZE",
+      analyzeModelPending:true,
+      activeLead:{leadId,path:vaultPath,selector:"BuggyAccountingVault.withdraw",
+        sourceEvidence:`${vaultPath}:0-400:${vaultSha}`,sourceExcerpt:buggyAccountingVault},
+      sources,
+      repositoryCommit:"c".repeat(40),
+      declarations:vaultDecls,
+      existingExperimentIds:executionOnlyIds,
+      constraints:{action:["assess_lead","defer_lead","discover_experiment"]},
+      enableSpecializedEscalation:false,
+    });
+    assert.notEqual(wordingOnlyDuplicate.action,"discover_experiment",
+      "A different hypothesis label must not requeue an identical executable sequence");
 
     // Full runLocalAudit integration with stageLock + controllerIndex + real git repo in source-0
     const auditDir = await mkdtemp(join(tmpdir(), "lotus-det-accounting-"));

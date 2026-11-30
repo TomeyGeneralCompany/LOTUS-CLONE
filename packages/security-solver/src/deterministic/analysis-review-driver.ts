@@ -449,7 +449,13 @@ export function driveDeterministicAuditTurn(
             cand.hypothesis,
             cand.sequence,
           ]);
-          return !existing.has(cand.id) && !existing.has(runnerId) && !existing.has(seqKey);
+          // The verifier's replay identity is path + selector + executable
+          // sequence. Hypothesis wording is metadata; treating it as part of
+          // the identity schedules the same probe twice and leaves a phantom
+          // test_constructed property when the verifier correctly rejects it.
+          const executionKey = JSON.stringify([cand.path,cand.selector,cand.sequence]);
+          return !existing.has(cand.id) && !existing.has(runnerId) &&
+            !existing.has(seqKey) && !existing.has(executionKey);
         });
 
         if (freshCandidate) {
