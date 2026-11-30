@@ -16,6 +16,7 @@ import { treeSitterFactsAdapter, isTreeSitterAvailable } from "./adapters/treesi
 import { javaParserFactsAdapter, isJavaParserAvailable } from "./adapters/javaparser-adapter";
 import { isMythrilAvailable } from "./adapters/mythril-adapter";
 import { isJoernAvailable } from "./adapters/joern-adapter";
+import {isZ3Available} from "./adapters/z3-adapter";
 import type { SourceSnapshot, StaticLeadHint } from "../controller-solidity-experiment-planner";
 import {canonicalElementaryAbiType} from "../solidity-abi-types";
 
@@ -189,6 +190,12 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
       availableOnHost = isMythrilAvailable();
     } else if (spec.id === "joern") {
       availableOnHost = isJoernAvailable();
+    } else if (spec.id === "libcst") {
+      availableOnHost = isLibCstAvailable();
+    } else if (spec.id === "tree-sitter") {
+      availableOnHost = isTreeSitterAvailable();
+    } else if (spec.id === "z3") {
+      availableOnHost = isZ3Available();
     } else if (spec.probeCommand) {
       try {
         execFileSync(spec.probeCommand[0], spec.probeCommand.slice(1), {

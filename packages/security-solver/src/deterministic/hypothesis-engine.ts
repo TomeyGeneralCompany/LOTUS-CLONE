@@ -769,6 +769,36 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
       });
     }
 
+    // 5b. Guarded public state writes are experiment targets too. The graph
+    // records a concrete caller guard and state-write witness; the planner
+    // then has to compile and execute the exact unauthorized/authorized path.
+    // Without this hypothesis, a valid guarded source transition never reaches
+    // the source-bound experiment compiler.
+    const guardedStateWrites = symFacts.filter((f) => f.kind === "state_write");
+    const authGuardFacts = symFacts.filter((f) => f.kind === "auth_guard");
+    if (hasAuthGuard && guardedStateWrites.length && authGuardFacts.length) {
+      const variables = [...new Set(guardedStateWrites.flatMap((f) =>
+        (f.metadata?.variables as string[] | undefined) || []))].sort();
+      const guard = authGuardFacts[0];
+      const write = guardedStateWrites[0];
+      pushUnique({
+        id: hypothesisId(sym.file, sym.qualifiedName, "access_control"),
+        language: sym.language,
+        file: sym.file,
+        line: write.line || guard.line || sym.line,
+        selector: sym.qualifiedName,
+        category: "access_control",
+        priority: Math.min(90, 62 + staticBoost),
+        disposition: "guarded_control",
+        statement: `Source guard on ${sym.qualifiedName} must reject unauthorized callers while allowing the guarded state transition (${variables.join(", ")}).`,
+        falsification: `Replay ${sym.qualifiedName} as an unauthorized caller and as the authorized caller; falsified if the unauthorized call changes ${variables.join(", ")} or the authorized write cannot occur.`,
+        rationale: `${sym.file}:${write.line || sym.line} records the state write and ${sym.file}:${guard.line || sym.line} records the detected caller guard; the experiment must verify the exact source semantics.`,
+        recommendedProbeKind: sym.language === "solidity" ? "solidity_sequence" : undefined,
+        recommendedAdapters: ["solidity-ast", "slither", "foundry"],
+        witnesses: [...authGuardFacts, ...guardedStateWrites].map(toWitness),
+      });
+    }
+
     // 6. HTML reflection sinks (JS / Python / Java)
     const htmlSinks = symFacts.filter((f) => f.kind === "sink_html");
     if (htmlSinks.length) {

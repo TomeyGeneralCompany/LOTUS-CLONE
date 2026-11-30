@@ -5,7 +5,7 @@ import {normalizeForcedOutlineCursor} from './outline-cursor';
 import {z} from "zod";
 import {javaSequenceSchema, type JavaSequence} from "./java-sequence";
 import {polyglotSequenceSchema,type PolyglotSequence} from "./polyglot-sequence";
-import {sourceGroundedSolidityProbe,traceProjectErc1155Callers,type GroundedSolidityProbe} from './controller-solidity-security-probes';
+import {sourceGroundedSolidityProbe,sourceGroundedSolidityProbes,traceProjectErc1155Callers,type GroundedSolidityProbe} from './controller-solidity-security-probes';
 import {constructSolidityExperiments,type ConstructionResult,type PreparedSecurityExperiment,type SourceSnapshot,type StaticLeadHint} from './controller-solidity-experiment-planner';
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import {privilegedRoleMutationCandidate} from './solidity-security-candidates';
@@ -188,8 +188,18 @@ export function controllerGroundedSolidityOptions(
   options?:{skipFinancialInvariants?:boolean},
   graph?:ProgramFactsGraph
 ):Array<{selector:string;probe:GroundedSolidityProbe}> {
-  void source;
-  if(!repositoryCommit)return [];
+  if(!repositoryCommit){
+    // Preserve only the legacy, fully source-proven protected-consumer role
+    // experiment when a repository revision is unavailable. Its complete
+    // source hashes and inherited consumer witnesses are still required; the
+    // general hypothesis planner remains disabled without a revision.
+    const target=snapshots.find(snapshot=>snapshot.path===path&&snapshot.content===source);
+    if(!target)return [];
+    return sourceGroundedSolidityProbes(source,menu,{path,peers:snapshots.map(snapshot=>({
+      path:snapshot.path,source:snapshot.content
+    }))});
+  }
+  const planningGraph=graph||buildProgramFactsGraph({sources:snapshots});
   const eligible=new Map<string,{selector:string;probe:GroundedSolidityProbe}>();
   const seen=new Set<string>();
   for(const entry of menu) {
@@ -197,8 +207,8 @@ export function controllerGroundedSolidityOptions(
     seen.add(entry.selector);
     // Production plans must have a matched deterministic source hypothesis;
     // legacy probe candidates are not admitted on their own.
-    const hypotheses=graph?evaluateAnalysisLead(graph,{leadId:`${path}:${entry.selector}`,
-      path,selector:entry.selector,sourceEvidence:`${path}:${entry.selector}`}).matchedHypotheses:[];
+    const hypotheses=evaluateAnalysisLead(planningGraph,{leadId:`${path}:${entry.selector}`,
+      path,selector:entry.selector,sourceEvidence:`${path}:${entry.selector}`}).matchedHypotheses;
     if(!hypotheses.length)continue;
     const candidate=constructSolidityExperiments({
       repositoryCommit,targetPath:path,targetSelector:entry.selector,
@@ -206,8 +216,15 @@ export function controllerGroundedSolidityOptions(
       skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads,
       hypotheses,
     });
-    if(!candidate.ok)continue;
-    const constructed=candidate.experiments.find(exp=>exp.hypothesisId&&
+    // One lead can carry independent hypotheses with different construction
+    // outcomes. A source-bound experiment for one hypothesis remains eligible
+    // even when a sibling (often relational) hypothesis is still unresolved.
+    // The analysis review records that construction failure separately; this
+    // preflight only selects the experiment whose own hypothesis and source
+    // witnesses passed the planner's binding checks.
+    const available=candidate.ok?candidate.experiments:
+      candidate.partialExperiments||[];
+    const constructed=available.find(exp=>exp.hypothesisId&&
       hypotheses.some(hypothesis=>hypothesis.id===exp.hypothesisId));
     if(!constructed||constructed.selector!==entry.selector)continue;
     eligible.set(entry.selector,{selector:entry.selector,probe:{

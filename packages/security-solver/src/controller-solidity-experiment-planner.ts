@@ -5791,7 +5791,10 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     const appendMany=(candidates:readonly (typeof choices[number])[])=>choices.push(...candidates);
     for(const hypothesis of input.hypotheses){
       if(hypothesis.language!=="solidity"||hypothesis.relational)continue;
-      if(!["ready_for_experiment","guarded_control"].includes(hypothesis.disposition))continue;
+      const canPlanSourceObservation=hypothesis.category==='access_control'&&
+        hypothesis.disposition==='needs_deeper_analysis';
+      if(!["ready_for_experiment","guarded_control"].includes(hypothesis.disposition)&&
+        !canPlanSourceObservation)continue;
       // The hypothesis family selects the source-to-sequence compiler. Each
       // compiler still proves its own concrete AST/source prerequisites, and
       // the binding pass below requires this hypothesis's own line witness.
@@ -5836,6 +5839,10 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
           appendMany(sourceDirectAssignmentExperiments(target,contract,method,input.declarations,indexed));
           appendMany(sourceInternalScalarSetterExperiments(target,contract,method,input.declarations,indexed));
           appendMany(sourceInternalMappingSetterExperiments(target,contract,method,input.declarations,indexed));
+          if(canPlanSourceObservation){
+            appendMany(sourceScalarDeltaExperiments(target,contract,method,input.declarations,indexed));
+            appendMany(sourceMappingDeltaExperiments(target,contract,method,input.declarations,indexed));
+          }
           appendMany(sourceStructOverrideExperiments(target,contract,method,input.declarations,indexed));
           break;
         case "accounting_invariant":
@@ -5865,7 +5872,6 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       }
     }
   }
-
   const hypothesisFailures:string[]=[];
   if(input.hypotheses!==undefined){
     const inherited=resolveInheritance(target,contract,indexed).chain;
@@ -5879,12 +5885,18 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     const bound:typeof choices=[];
     const lineWitness=(file:string,line:number):SourceWitness|undefined=>{
       const source=indexed.get(file);if(!source||line<1)return undefined;
-      let start=0;for(let current=1;current<line;current++){
-        const next=source.content.indexOf('\n',start);if(next<0)return undefined;start=next+1;
+      let lineStart=0;for(let current=1;current<line;current++){
+        const next=source.content.indexOf('\n',lineStart);if(next<0)return undefined;lineStart=next+1;
       }
-      const end=source.content.indexOf('\n',start);
-      return {path:file,sourceSha256:source.sha256,start,
-        end:end<0?source.content.length:end+1,symbol:'hypothesis:'+input.targetSelector};
+      const newline=source.content.indexOf('\n',lineStart);
+      const lineEnd=newline<0?source.content.length:newline;
+      const text=source.content.slice(lineStart,lineEnd);
+      const leading=text.match(/^[ \t]*/)?.[0].length||0;
+      const trailing=text.match(/[ \t]*$/)?.[0].length||0;
+      const start=lineStart+leading;
+      const end=Math.max(start,lineEnd-trailing);
+      return {path:file,sourceSha256:source.sha256,start,end,
+        symbol:'hypothesis:'+input.targetSelector};
     };
     const compatibleFamily=(category:SecurityHypothesis['category'],property:string)=>{
       const p=property.toLowerCase();
@@ -5978,15 +5990,24 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
         if(!count)hypothesisFailures.push(h.id+':relational_property_fixture_or_observation_not_constructible');
         continue;
       }
-      if(!['ready_for_experiment','guarded_control'].includes(h.disposition)){
+      const hypothesisCanObserveSourceState=h.disposition==='needs_deeper_analysis'&&
+        h.category==='access_control';
+      if(!['ready_for_experiment','guarded_control'].includes(h.disposition)&&
+        !hypothesisCanObserveSourceState){
         hypothesisFailures.push(h.id+':hypothesis_disposition_'+h.disposition);continue;
       }
-      const matching=choices.filter(c=>compatibleFamily(h.category,c.property)&&
-        c.witnesses.some(w=>w.path===input.targetPath&&w.sourceSha256===target.sha256&&
-          hWitnesses.some(hw=>hw.path===w.path&&hw.start>=w.start&&hw.end<=w.end)));
-      if(!matching.length){hypothesisFailures.push(h.id+':no_compatible_source_property_for_'+h.category);continue;}
+      const matching=choices.filter(c=>{
+        const sourceObservation=hypothesisCanObserveSourceState&&
+          /^source-(?:defined direct state assignment|defined bounded scalar transition|defined proportional scalar transition|funded mapping balance|backed mapping conservation|paired scalar conservation)/i.test(c.property);
+        return (sourceObservation||compatibleFamily(h.category,c.property))&&
+          c.witnesses.some(w=>w.path===input.targetPath&&w.sourceSha256===target.sha256&&
+            hWitnesses.some(hw=>hw.path===w.path&&hw.start>=w.start&&hw.end<=w.end));
+      });
+      if(!matching.length){continue;}
       for(const candidate of matching)bound.push({...candidate,hypothesisId:h.id,
-        hypothesis:h.statement+' Falsifier: '+h.falsification,
+        hypothesis:hypothesisCanObserveSourceState
+          ? 'Hypothesis to test: '+h.statement+' Source-observed assertion: '+candidate.hypothesis
+          : h.statement+' Falsifier: '+h.falsification,
         witnesses:[...candidate.witnesses,...hWitnesses]});
     }
     choices.splice(0,choices.length,...bound);
