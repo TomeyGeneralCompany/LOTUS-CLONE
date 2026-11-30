@@ -5885,7 +5885,7 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
               input.declarations,indexed);
             if(!built)continue;
             bound.push({hypothesis:h.statement+' Falsifier: '+h.falsification,
-              hypothesisId:h.id,property:'hypothesis '+rel.propertyKind+': '+built.property,
+              hypothesisId:h.id,property:built.property,
               sequence:built.sequence,witnesses:[...built.witnesses,...hWitnesses]});
             count++;
           }
@@ -5941,11 +5941,16 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       failures.push({property:c.property,code:graph.code,detail:graph.detail});
       continue;
     }
+    // The executable plan has one identity whether it was first enumerated
+    // generically or later bound to an analysis hypothesis. Keep hypothesis
+    // provenance on the record, but do not make it change the identity of the
+    // same source, property, and exact sequence; otherwise queued work is
+    // rediscovered after analysis attaches its hypothesis.
     const payload={sourceCommit:input.repositoryCommit,path:input.targetPath,
-      selector:input.targetSelector,hypothesisId:c.hypothesisId||null,
-      property:c.property,sequence:c.sequence};
+      selector:input.targetSelector,property:c.property,sequence:c.sequence};
     const id=hash(JSON.stringify(payload));
-    if(seen.has(id))continue;seen.add(id);
+    const dedupeKey=JSON.stringify([id,c.hypothesisId||null]);
+    if(seen.has(dedupeKey))continue;seen.add(dedupeKey);
     out.push({version:1,id,language:'solidity',status:'constructed',
       ...(c.hypothesisId?{hypothesisId:c.hypothesisId}:{}),
       path:input.targetPath,selector:input.targetSelector,
