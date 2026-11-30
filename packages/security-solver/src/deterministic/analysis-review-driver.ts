@@ -338,10 +338,18 @@ export function evaluateDeterministicAnalysisTurn(
       declarations: input.declarations,
       skipLegacy: false,
       staticLeads: input.staticLeads,
+      hypotheses: decision.matchedHypotheses,
     });
     if (constructed.ok) {
+      for(const unresolved of constructed.unresolved||[]){
+        constructionUnresolvedCategories.push(unresolved.category);
+        const detail=`UNKNOWN_ASSERTION(${unresolved.category}): ${unresolved.reason}`;
+        constructionUnresolvedReasons.push(detail);
+        if(!unresolvedReasons.includes(detail))unresolvedReasons.push(detail);
+      }
       for (const exp of constructed.experiments) {
-        if(exp.securityProperty.startsWith("financial ")){
+        if(exp.securityProperty.startsWith("financial ")||
+          /^hypothesis-driven (?:conservation|supply-accounting|share-accounting|interest-accrual) experiment/.test(exp.securityProperty)){
           const original=input.sources.find(source=>source.path===exp.path);
           if(original){
             const propertyProbe=runPreparedFinancialFoundryProperty(original,exp);

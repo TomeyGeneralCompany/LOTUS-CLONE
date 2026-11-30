@@ -79,6 +79,25 @@ export interface ConstructionInput {
   skipFinancialInvariants?:boolean;
   staticLeads?:readonly StaticLeadHint[];
   invariants?:readonly SourceInvariant[];
+  /** Source-facts hypotheses are the experiment request; source analysis below
+   * only proves an executable realization of the requested relation. */
+  hypotheses?:readonly SourceExperimentHypothesis[];
+}
+
+export interface SourceExperimentHypothesis {
+  file:string;
+  selector:string;
+  statement:string;
+  falsification:string;
+  relational?:{
+    id:string;
+    entrypoints:readonly string[];
+    stateDependencies:readonly string[];
+    propertyKind:string;
+    expectedRelation:string;
+    requiredObservations:readonly string[];
+    unresolvedPrerequisites:readonly string[];
+  };
 }
 export interface PreparedSecurityExperiment {
   version:1;id:string;language:'solidity';status:'constructed';
@@ -87,7 +106,7 @@ export interface PreparedSecurityExperiment {
   sequence:SoliditySequence;
 }
 export type ConstructionResult =
-  | {ok:true;experiments:PreparedSecurityExperiment[]}
+  | {ok:true;experiments:PreparedSecurityExperiment[];unresolved?:Array<{category:InvariantUnresolvedCategory;reason:string}>}
   | {ok:false;code:string;detail:string;unresolvedCategory?:InvariantUnresolvedCategory};
 
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
@@ -2834,6 +2853,96 @@ function sourceFactoryCloneExperiment(
   return candidate;
 }
 
+function selectorMethod(selector:string):string {
+  const member=selector.slice(selector.lastIndexOf('.')+1);
+  return member.slice(0,member.indexOf('(')<0?undefined:member.indexOf('('));
+}
+
+function constructRelationalHypothesisExperiments(
+  input:ConstructionInput,target:SourceSnapshot,contract:any,
+  indexed:ReadonlyMap<string,SourceSnapshot>,
+):{experiments:Array<{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]}>,
+  unresolved:Array<{category:InvariantUnresolvedCategory;reason:string}>} {
+  const selector=`${contract.name}.${input.targetSelector.slice(input.targetSelector.lastIndexOf('.')+1)}`;
+  const relations=(input.hypotheses||[]).filter(h=>h.file===target.path&&h.relational&&
+    h.relational.entrypoints.includes(selector)&&
+    ['conservation','supply-accounting','share-accounting','interest-accrual'].includes(h.relational.propertyKind));
+  if(!relations.length)return {experiments:[],unresolved:[]};
+
+  const functions=(contract.subNodes||[]).filter((n:any)=>n.type==='FunctionDefinition'&&n.body&&
+    ['public','external'].includes(n.visibility));
+  const targetVariants=functions.filter((fn:any)=>fn.name===selectorMethod(selector));
+  const results:Array<{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]}>=[];
+  const unresolved:Array<{category:InvariantUnresolvedCategory;reason:string}>=[];
+  const seen=new Set<string>();
+
+  for(const hypothesis of relations){
+    let realized=false;
+    const relation=hypothesis.relational!;
+    for(const fn of targetVariants){
+      const targetSignature=canonicalFunctionIdentity(fn);
+      const companions=relation.entrypoints.filter(ep=>ep!==selector)
+        .map(selectorMethod).filter((name,i,self)=>name&&self.indexOf(name)===i);
+      for(const companionName of companions){
+        // The facts hypothesis supplies the pair. AST extraction supplies only
+        // overload resolution, source witnesses, argument semantics and fixture proof.
+        const initial=extractSourceInvariantDescriptor(target,contract,fn.name,
+          input.declarations,indexed,undefined,targetSignature);
+        const inferredCompanion=initial.ok&&initial.invariant.companionTarget
+          ?selectorMethod(initial.invariant.companionTarget):undefined;
+        const companionSignatures=initial.ok
+          ? inferredCompanion===companionName
+            ? functions.filter((candidate:any)=>candidate.name===companionName).map(canonicalFunctionIdentity):[]
+          : initial.companionCandidates?.filter(signature=>signature.slice(0,signature.indexOf('('))===companionName)||[];
+        for(const companionSignature of companionSignatures){
+          if(!companionSignature||companionSignature==='()')continue;
+          const extracted=extractSourceInvariantDescriptor(target,contract,fn.name,
+            input.declarations,indexed,companionSignature,targetSignature);
+          if(!extracted.ok)continue;
+          const invariant=extracted.invariant;
+          const getters=[invariant.transitionPlan?.totalScalarGetter,
+            invariant.transitionPlan?.balanceMappingGetter,
+            invariant.transitionPlan?.typedObservation?.getter]
+            .filter((x):x is string=>Boolean(x)).map(getter=>getter.slice(0,getter.indexOf('(')));
+          const dependencies=new Set(relation.stateDependencies.map(state=>state.slice(state.lastIndexOf('.')+1)));
+          if(!getters.some(getter=>dependencies.has(getter)))continue;
+          const extractedKind=invariant.propertyKind;
+          const expectedKinds:Record<string,InvariantPropertyKind[]>={
+            conservation:['conservation'],
+            'supply-accounting':['supply-accounting','conservation'],
+            'share-accounting':['share-accounting','conservation'],
+            'interest-accrual':['interest-accrual'],
+          };
+          if(!expectedKinds[relation.propertyKind]?.includes(extractedKind))continue;
+          invariant.predictedRelation=`${relation.expectedRelation} Executable source scenario: ${invariant.predictedRelation}`;
+          invariant.falsifier=`${hypothesis.falsification} Executable replay: ${invariant.falsifier}`;
+          const built=constructCoreInvariantExperiment(invariant,target,contract,input.declarations,indexed);
+          if(!built)continue;
+          realized=true;
+          built.hypothesis=hypothesis.statement;
+          built.property=`hypothesis-driven ${relation.propertyKind} experiment (${relation.entrypoints.join(' -> ')})`;
+          const key=JSON.stringify([built.property,built.sequence]);
+          if(!seen.has(key)){seen.add(key);results.push(built);}
+        }
+      }
+    }
+    if(!realized)unresolved.push({category:'no_supported_property',
+      reason:`Facts-derived ${relation.propertyKind} hypothesis ${relation.entrypoints.join(' -> ')} was not realizable: ${relation.unresolvedPrerequisites.join(', ')||'no executable source-backed transition/readback matched its declared pair and state dependencies'}`});
+  }
+  return {experiments:results,unresolved};
+}
+
+function hypothesisCategoriesForExperiment(property:string):string[] {
+  const p=property.toLowerCase();
+  if(/reinitializ|initializer|constructor takeover/.test(p))return ['reinitialization'];
+  if(/selfdestruct|delegatecall|tx\.origin|privileged primitive/.test(p))return ['privileged_primitive'];
+  if(/accounting|conservation|interest|share/.test(p))return ['accounting_invariant'];
+  if(/mint|supply creation/.test(p))return ['minting','value_extraction'];
+  if(/drain|fund extraction|asset extraction|unauthorized withdrawal/.test(p))return ['value_extraction'];
+  if(/authoriz|owner|operator|role|privileg|guard|pause|permission/.test(p))return ['access_control'];
+  return [];
+}
+
 export function constructSolidityExperiments(input:ConstructionInput):ConstructionResult {
   if(!/^[a-f0-9]{40}$/.test(input.repositoryCommit))
     return {ok:false,code:'INVALID_COMMIT',detail:'Expected a source commit SHA'};
@@ -2857,6 +2966,16 @@ export function constructSolidityExperiments(input:ConstructionInput):Constructi
   const contract=(ast.children||[]).find((n:any)=>n.type==='ContractDefinition'&&n.name===contractName);
   if(!contract)return {ok:false,code:'TARGET_NOT_DECLARED',detail:input.targetSelector};
   const choices:{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]}[]=[];
+  // Relational hypotheses define which functions and property are under test.
+  // A hypothesis is admitted only after the selected pair is resolved to exact
+  // source signatures, its observed state intersects the hypothesis dependencies,
+  // and the ordinary fixture/assertion gate proves the resulting EVM scenario.
+  const hypothesisPlan=constructRelationalHypothesisExperiments(input,target,contract,indexed);
+  const hypothesisExperiments=hypothesisPlan.experiments;
+  choices.push(...hypothesisExperiments);
+  const hasFinancialHypothesis=(input.hypotheses||[]).some(h=>h.file===target.path&&h.relational&&
+    h.relational.entrypoints.includes(`${contract.name}.${method}`)&&
+    ['conservation','supply-accounting','share-accounting','interest-accrual'].includes(h.relational.propertyKind));
   if(!input.skipLegacy) {
     // Preserve existing strict role-transition proof as first source of plans.
     const peers=[...indexed.values()].map(s=>({path:s.path,source:s.content}));
@@ -2908,10 +3027,21 @@ export function constructSolidityExperiments(input:ConstructionInput):Constructi
   // Runs alongside authorization probes because accounting conservation is a
   // distinct security property; refuses to fabricate when prerequisites fail.
   let invariantUnresolved: {category: InvariantUnresolvedCategory; reason: string} | null = null;
+  if(hypothesisPlan.unresolved.length)invariantUnresolved=hypothesisPlan.unresolved[0];
   const suppliedInvariant = (input.invariants || []).find(
     (inv) => inv.target === input.targetSelector && inv.sourceSha256 === target.sha256,
   );
-  if (input.skipFinancialInvariants) {
+  if (hasFinancialHypothesis) {
+    // Do not silently substitute a second, selector-driven financial plan when
+    // a facts-derived relation exists. Its selected pair and property must be
+    // realizable or the relation remains explicitly unresolved.
+    if(!hypothesisExperiments.length&&!invariantUnresolved){
+      const rel=(input.hypotheses||[]).find(h=>h.file===target.path&&h.relational&&
+        h.relational.entrypoints.includes(`${contract.name}.${method}`));
+      invariantUnresolved={category:'no_supported_property',
+        reason:`Facts-derived ${rel?.relational?.propertyKind||'relational'} hypothesis could not be realized: ${rel?.relational?.unresolvedPrerequisites.join(', ')||'no executable source-backed transition/readback matched its declared pair and state dependencies'}`};
+    }
+  } else if (input.skipFinancialInvariants) {
     // Caller explicitly defers financial-invariant discovery to the ANALYZE stage.
   } else if (suppliedInvariant) {
     const built = constructCoreInvariantExperiment(suppliedInvariant, target, contract, input.declarations, indexed);
@@ -2964,6 +3094,36 @@ export function constructSolidityExperiments(input:ConstructionInput):Constructi
       invariantUnresolved.reason=issues.slice(0,18).join('; ').slice(0,1500);
   }
 
+  // In the audit driver, hypotheses are authoritative work items. Existing
+  // source analyzers may prove a concrete sequence, but the result is admitted
+  // only when its property is among the hypotheses for this source entrypoint.
+  // Direct callers that omit `hypotheses` retain the constructor API's legacy
+  // exploratory behavior.
+  if(input.hypotheses!==undefined){
+    const canonicalTarget=`${contract.name}.${method}`;
+    const targetHypotheses=input.hypotheses.filter(h=>h.file===target.path&&
+      (h.selector===input.targetSelector||h.selector===canonicalTarget));
+    const linked:typeof choices=[];
+    for(const candidate of choices){
+      const categories=candidate.property.startsWith('hypothesis-driven ')
+        ? targetHypotheses.filter(h=>h.relational&&
+            candidate.property.includes(h.relational.propertyKind))
+        : targetHypotheses.filter(h=>hypothesisCategoriesForExperiment(candidate.property).includes(h.category)||
+            (h.category==='relational_state'&&h.relational?.propertyKind==='authorization-chain'&&
+              hypothesisCategoriesForExperiment(candidate.property).includes('access_control')));
+      const sourceHypothesis=categories.find(h=>!h.relational)||categories[0];
+      if(!sourceHypothesis)continue;
+      candidate.hypothesis=sourceHypothesis.statement;
+      if(!candidate.property.startsWith('hypothesis-driven '))
+        candidate.property=`hypothesis-driven ${sourceHypothesis.category} experiment (${candidate.property})`;
+      linked.push(candidate);
+    }
+    if(!linked.length&&choices.length&&!invariantUnresolved)
+      invariantUnresolved={category:'no_supported_property',
+        reason:`Source constructor candidates for ${input.targetSelector} do not realize any matched source-facts hypothesis`};
+    choices.length=0;choices.push(...linked);
+  }
+
   if (!choices.length) {
     const unresolvedCategory: InvariantUnresolvedCategory =
       invariantUnresolved?.category || 'no_supported_property';
@@ -2995,5 +3155,6 @@ export function constructSolidityExperiments(input:ConstructionInput):Constructi
       hypothesis:c.hypothesis,securityProperty:c.property,witnesses:c.witnesses,
       prerequisites:graph.ordered,sequence:c.sequence});
   }
-  return {ok:true,experiments:out};
+  return {ok:true,experiments:out,
+    ...(invariantUnresolved?{unresolved:[invariantUnresolved]}:{})};
 }
