@@ -87,6 +87,7 @@ export interface ConstructionInput {
 export interface SourceExperimentHypothesis {
   file:string;
   selector:string;
+  category:string;
   statement:string;
   falsification:string;
   relational?:{
@@ -2920,7 +2921,6 @@ function constructRelationalHypothesisExperiments(
           if(!built)continue;
           realized=true;
           built.hypothesis=hypothesis.statement;
-          built.property=`hypothesis-driven ${relation.propertyKind} experiment (${relation.entrypoints.join(' -> ')})`;
           const key=JSON.stringify([built.property,built.sequence]);
           if(!seen.has(key)){seen.add(key);results.push(built);}
         }
@@ -3105,17 +3105,18 @@ export function constructSolidityExperiments(input:ConstructionInput):Constructi
       (h.selector===input.targetSelector||h.selector===canonicalTarget));
     const linked:typeof choices=[];
     for(const candidate of choices){
-      const categories=candidate.property.startsWith('hypothesis-driven ')
-        ? targetHypotheses.filter(h=>h.relational&&
-            candidate.property.includes(h.relational.propertyKind))
-        : targetHypotheses.filter(h=>hypothesisCategoriesForExperiment(candidate.property).includes(h.category)||
-            (h.category==='relational_state'&&h.relational?.propertyKind==='authorization-chain'&&
-              hypothesisCategoriesForExperiment(candidate.property).includes('access_control')));
-      const sourceHypothesis=categories.find(h=>!h.relational)||categories[0];
+      const categories=hypothesisCategoriesForExperiment(candidate.property);
+      const propertyKind=candidate.property.match(/\b(conservation|supply-accounting|share-accounting|interest-accrual)\b/)?.[1];
+      const eligible=targetHypotheses.filter(h=>categories.includes(h.category)||
+        (h.category==='relational_state'&&h.relational?.propertyKind==='authorization-chain'&&
+          categories.includes('access_control')));
+      const matchesProperty=(h:SourceExperimentHypothesis)=>!h.relational||!propertyKind||
+        h.relational.propertyKind===propertyKind||
+        (propertyKind==='conservation'&&['supply-accounting','share-accounting'].includes(h.relational.propertyKind));
+      const sourceHypothesis=eligible.find(h=>h.statement===candidate.hypothesis&&matchesProperty(h))||
+        eligible.find(matchesProperty);
       if(!sourceHypothesis)continue;
       candidate.hypothesis=sourceHypothesis.statement;
-      if(!candidate.property.startsWith('hypothesis-driven '))
-        candidate.property=`hypothesis-driven ${sourceHypothesis.category} experiment (${candidate.property})`;
       linked.push(candidate);
     }
     if(!linked.length&&choices.length&&!invariantUnresolved)
