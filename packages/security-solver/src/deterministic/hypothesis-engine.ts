@@ -57,6 +57,9 @@ export interface RelationalHypothesis {
   unrelatedUnresolvedCalls: string[];
   /** Combined property + fixture prerequisites (excludes unrelated unresolved calls). */
   unresolvedPrerequisites: string[];
+  /** A visible projection is a separate obligation and never discharges its parent. */
+  observationScope?: "complete" | "observable_projection";
+  projectionOf?: string;
 }
 
 export type HypothesisDisposition =
@@ -511,7 +514,7 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
                 ? `Unauthorized mutation via ${entryList[0]} must not satisfy privilege guard consumed by ${entryList[1]} on [${stateDeps.join(", ")}].`
                 : `Ordered interaction ${entryList.join(" -> ")} must preserve state consistency across [${stateDeps.join(", ")}].`;
 
-    results.push({
+    const fullHypothesis: RelationalHypothesis = {
       id,
       file: pair.file,
       language: symbolByQualified.get(pair.a)?.language || "solidity",
@@ -525,7 +528,46 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
       fixturePrerequisites: [...new Set(fixturePrerequisites)].sort(),
       unrelatedUnresolvedCalls: [...new Set(unrelatedUnresolvedCalls)].sort(),
       unresolvedPrerequisites,
-    });
+      observationScope: "complete",
+    };
+    results.push(fullHypothesis);
+
+    // Keep an inaccessible state variable from suppressing a separately
+    // observable accounting property. This is a distinct, explicitly scoped
+    // hypothesis over the public projection; it never claims to prove the
+    // complete parent relation or make the hidden state observable.
+    if (isFinancial && propertyRequiredPrerequisites.length > 0) {
+      const observableStateDeps = stateDeps.filter((sv) => {
+        const state = stateVarSymbols.get(sv);
+        if (state?.visibility !== "public") return false;
+        return state.returnType !== "mapping" && !state.returnType?.endsWith("[]") ||
+          Boolean(state.publicGetterInputs?.length);
+      });
+      if (observableStateDeps.length > 0 && observableStateDeps.length < stateDeps.length) {
+        const observations = observableStateDeps.map((sv) => {
+          const state = stateVarSymbols.get(sv)!;
+          return state.returnType === "mapping" || state.returnType?.endsWith("[]")
+            ? `${state.name}(${state.publicGetterInputs!.join(",")})`
+            : `${state.name}()`;
+        });
+        const projectionId = relationalId(pair.file, entryList, observableStateDeps, propertyKind);
+        if (!seen.has(projectionId)) {
+          seen.add(projectionId);
+          const projectionDependencies = [...new Set(fixturePrerequisites)].sort();
+          results.push({
+            ...fullHypothesis,
+            id: projectionId,
+            stateDependencies: observableStateDeps,
+            expectedRelation: `Observable projection of ${expectedRelation} over [${observableStateDeps.join(", ")}]; this experiment does not establish the inaccessible portions of the complete relation.`,
+            requiredObservations: [...new Set(observations)].sort(),
+            propertyRequiredPrerequisites: [],
+            unresolvedPrerequisites: projectionDependencies,
+            observationScope: "observable_projection",
+            projectionOf: id,
+          });
+        }
+      }
+    }
   }
 
   results.sort(
