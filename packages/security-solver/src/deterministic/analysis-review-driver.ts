@@ -338,10 +338,18 @@ export function evaluateDeterministicAnalysisTurn(
       declarations: input.declarations,
       skipLegacy: false,
       staticLeads: input.staticLeads,
+      hypotheses: decision.matchedHypotheses,
     });
     if (constructed.ok) {
+      for(const unresolved of constructed.unresolved||[]){
+        constructionUnresolvedCategories.push(unresolved.category);
+        const detail=`UNKNOWN_ASSERTION(${unresolved.category}): ${unresolved.reason}`;
+        constructionUnresolvedReasons.push(detail);
+        if(!unresolvedReasons.includes(detail))unresolvedReasons.push(detail);
+      }
       for (const exp of constructed.experiments) {
-        if(exp.securityProperty.startsWith("financial ")){
+        if(exp.securityProperty.startsWith("financial ")||
+          /^hypothesis-driven (?:conservation|supply-accounting|share-accounting|interest-accrual) experiment/.test(exp.securityProperty)){
           const original=input.sources.find(source=>source.path===exp.path);
           if(original){
             const propertyProbe=runPreparedFinancialFoundryProperty(original,exp);
@@ -441,7 +449,13 @@ export function driveDeterministicAuditTurn(
             cand.hypothesis,
             cand.sequence,
           ]);
-          return !existing.has(cand.id) && !existing.has(runnerId) && !existing.has(seqKey);
+          // The verifier's replay identity is path + selector + executable
+          // sequence. Hypothesis wording is metadata; treating it as part of
+          // the identity schedules the same probe twice and leaves a phantom
+          // test_constructed property when the verifier correctly rejects it.
+          const executionKey = JSON.stringify([cand.path,cand.selector,cand.sequence]);
+          return !existing.has(cand.id) && !existing.has(runnerId) &&
+            !existing.has(seqKey) && !existing.has(executionKey);
         });
 
         if (freshCandidate) {
