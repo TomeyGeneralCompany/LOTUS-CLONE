@@ -5,7 +5,7 @@ import {normalizeForcedOutlineCursor} from './outline-cursor';
 import {z} from "zod";
 import {javaSequenceSchema, type JavaSequence} from "./java-sequence";
 import {polyglotSequenceSchema,type PolyglotSequence} from "./polyglot-sequence";
-import {sourceGroundedSolidityProbe,sourceGroundedSolidityProbes,traceProjectErc1155Callers,type GroundedSolidityProbe} from './controller-solidity-security-probes';
+import {sourceGroundedSolidityProbe,traceProjectErc1155Callers,type GroundedSolidityProbe} from './controller-solidity-security-probes';
 import {constructSolidityExperiments,type ConstructionResult,type PreparedSecurityExperiment,type SourceSnapshot,type StaticLeadHint} from './controller-solidity-experiment-planner';
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import {privilegedRoleMutationCandidate} from './solidity-security-candidates';
@@ -21,7 +21,7 @@ import { SoliditySourceIndex } from "./solidity-source-index";
 import { allocateAuditContext, compactAuditContext, compactAuditContextWithRequiredTail, auditCheckpoint, fitAuditToolOutput, latestAuditExchangeStart } from "./audit-context";
 import { soliditySequenceSchema, soliditySequenceJsonSchema, type SoliditySequence } from "./solidity-sequence";
 import { readSourcePage, searchSourcePage, listSourcePage, pageOffset, type ReadSpan } from "./source-inspection";
-import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph } from "./deterministic";
+import { buildAnalysisCandidateQueue, reconcileStagedLeadSelectors, buildProgramFactsGraph, createHostFactsAdapters, detectAvailableAdapters, driveDeterministicAuditTurn, evaluateAnalysisLead, generateHypotheses, generateRelationalHypotheses, isTestOrMockContractPath, resolveLocalModelAdapter, type ClosedLoopLeadResult, type DeterministicAnalysisResult, type EscalationCache, type ProgramFactsGraph, type SecurityHypothesis } from "./deterministic";
 import { auditActionSchema, auditProtocolPrompt, decodeAuditAction } from "./local-audit-protocol";
 import { appendFileSync } from "node:fs";
 import { appendFile, mkdtemp, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
@@ -185,36 +185,30 @@ export function controllerGroundedSolidityOptions(
   path:string,source:string,menu:SolidityProbeDeclaration[],
   snapshots:readonly SourceSnapshot[],repositoryCommit:string|null,
   staticLeads?:readonly StaticLeadHint[],
-  options?:{skipFinancialInvariants?:boolean}
+  options?:{skipFinancialInvariants?:boolean},
+  graph?:ProgramFactsGraph
 ):Array<{selector:string;probe:GroundedSolidityProbe}> {
-  const peers=snapshots.map(s=>({path:s.path,source:s.content}));
-  const legacy=sourceGroundedSolidityProbes(source,menu,{path,peers});
-  if(!repositoryCommit)return legacy;
-  const eligible=new Map(legacy.map(item=>[item.selector,item]));
-  const roleCandidate=privilegedRoleMutationCandidate(
-    path,source,snapshots.map(snapshot=>snapshot.content));
+  void source;
+  if(!repositoryCommit)return [];
+  const eligible=new Map<string,{selector:string;probe:GroundedSolidityProbe}>();
   const seen=new Set<string>();
   for(const entry of menu) {
     if(entry.operation!=='send'||seen.has(entry.selector))continue;
     seen.add(entry.selector);
-    const separator=entry.selector.lastIndexOf('.');
-    const entryContract=separator>0?entry.selector.slice(0,separator):'';
-    const entryMethod=separator>0?
-      entry.selector.slice(separator+1).split('(')[0]:'';
-    const isSourceProvenRoleMutation=Boolean(roleCandidate&&
-      roleCandidate.selector.slice(0,roleCandidate.selector.lastIndexOf('.'))===entryContract&&
-      roleCandidate.method===entryMethod);
-    // A legacy probe may observe only the role getter. Prefer the exact
-    // source-derived consumer-impact plan so the scheduled plan is the same
-    // property that ANALYZE records in its obligations ledger.
-    if(eligible.has(entry.selector)&&!isSourceProvenRoleMutation)continue;
+    // Production plans must have a matched deterministic source hypothesis;
+    // legacy probe candidates are not admitted on their own.
+    const hypotheses=graph?evaluateAnalysisLead(graph,{leadId:`${path}:${entry.selector}`,
+      path,selector:entry.selector,sourceEvidence:`${path}:${entry.selector}`}).matchedHypotheses:[];
+    if(!hypotheses.length)continue;
     const candidate=constructSolidityExperiments({
       repositoryCommit,targetPath:path,targetSelector:entry.selector,
       sources:snapshots,declarations:menu,skipLegacy:true,
-      skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads
+      skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads,
+      hypotheses,
     });
     if(!candidate.ok)continue;
-    const constructed=candidate.experiments[0];
+    const constructed=candidate.experiments.find(exp=>exp.hypothesisId&&
+      hypotheses.some(hypothesis=>hypothesis.id===exp.hypothesisId));
     if(!constructed||constructed.selector!==entry.selector)continue;
     eligible.set(entry.selector,{selector:entry.selector,probe:{
       hypothesis:constructed.hypothesis,sequence:constructed.sequence,
@@ -310,6 +304,28 @@ export async function runLocalAudit(
   const deterministicEscalationCache:EscalationCache=new Map();
   let deterministicProgramGraph:ProgramFactsGraph|null=null;
   let deterministicSourceSnapshots:SourceSnapshot[]=[];
+  const hypothesisCache=new Map<string,SecurityHypothesis[]>();
+  let generatedHypothesesCache:SecurityHypothesis[]|null=null;
+  const hypothesesForLead=(path:string,selector:string,sourceEvidence=`${path}:${selector}`)=>{
+    if(!deterministicProgramGraph)return [] as SecurityHypothesis[];
+    const key=path+'\u0000'+selector;
+    const cached=hypothesisCache.get(key);if(cached)return cached;
+    const matched=evaluateAnalysisLead(deterministicProgramGraph,{leadId:key,path,selector,
+      sourceEvidence}).matchedHypotheses;
+    hypothesisCache.set(key,matched);return matched;
+  };
+  const hypothesesForConcreteTarget=(target:{path:string;selector:string;witness:string})=>{
+    if(!deterministicProgramGraph)return [] as SecurityHypothesis[];
+    const proof=/^(.*):([a-f0-9]{64}):(\d+):(\d+)$/.exec(target.witness);
+    if(!proof)return [] as SecurityHypothesis[];
+    const method=target.selector.slice(target.selector.lastIndexOf('.')+1).split('(')[0];
+    generatedHypothesesCache??=generateHypotheses(deterministicProgramGraph);
+    return generatedHypothesesCache.filter(hypothesis=>hypothesis.language==='solidity'&&
+      hypothesis.file===proof[1]&&
+      hypothesis.selector.slice(hypothesis.selector.lastIndexOf('.')+1).split('(')[0]===method&&
+      hypothesis.witnesses.some(witness=>witness.file===proof[1]&&
+        witness.line>=Number(proof[3])&&witness.line<=Number(proof[4])));
+  };
   const deterministicDeclarationsCache=new Map<string,SolidityProbeDeclaration[]>();
   let analysisInventoryMeta={inventoryTotal:0,admittedCount:0,queuedRemaining:0,blockedCount:0};
   let analysisProgressStore:AnalysisProgressStore|null=null;
@@ -446,10 +462,13 @@ export async function runLocalAudit(
         repairBlocked++;
         continue;
       }
+      const leadHypotheses=analysisResults.get(lead.id)?.decision.matchedHypotheses||
+        hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence);
       const constructFixtureSlice=(checkpoint?:FixtureSearchCheckpoint)=>constructSolidityExperiments({
           repositoryCommit:lead.sourceCommit,targetPath:lead.path,
           targetSelector:lead.selector,sources:deterministicSourceSnapshots,
           declarations,staticLeads:limits.staticLeads||[],
+          hypotheses:leadHypotheses,
           fixtureSearchCheckpoint:checkpoint,fixtureSearchNodeBudget:512,
         });
       let constructed:ConstructionResult;
@@ -577,6 +596,7 @@ export async function runLocalAudit(
               repositoryCommit:lead.sourceCommit,targetPath:target.path,
               targetSelector:target.selector,sources:deterministicSourceSnapshots,
               declarations:implMenu,staticLeads:limits.staticLeads||[],
+              hypotheses:hypothesesForConcreteTarget(target),
             });
             if(candidate.ok)successful.push(candidate);
             else {
@@ -618,6 +638,8 @@ export async function runLocalAudit(
               repositoryCommit:lead.sourceCommit,targetPath:caller.path,
               targetSelector:caller.selector,sources:deterministicSourceSnapshots,
               declarations:menu,staticLeads:limits.staticLeads||[],
+              hypotheses:hypothesesForLead(caller.path,caller.selector,
+                `${caller.path}:${caller.selector}`),
             });
             if(candidate.ok||candidate.partialExperiments?.length){
               if(candidate.ok)successful.push(candidate);
@@ -661,8 +683,11 @@ export async function runLocalAudit(
           ...exp.witnesses.map(w=>[w.path,w.sourceSha256,w.start,w.end,w.symbol].join(":"))];
         const id=preexisting?.id||JSON.stringify([exp.path,exp.selector,plan.answer,"repair",exp.id]);
         const limitedToCaller=callerOnly.has(exp.path+":"+exp.selector);
-        const propertyId=createHash("sha256").update(JSON.stringify([
-          lead.id,limitedToCaller?"caller_scope:"+exp.securityProperty:exp.securityProperty,witnesses])).digest("hex");
+        const propertyId=limitedToCaller?
+          createHash("sha256").update(JSON.stringify([
+            lead.id,"caller_scope",exp.hypothesisId||null,exp.securityProperty,witnesses])).digest("hex"):
+          exp.hypothesisId||createHash("sha256").update(JSON.stringify([
+            lead.id,exp.securityProperty,witnesses])).digest("hex");
         const alreadyLinked=analysisProgressStore.records.get(lead.id)?.properties
           .some(p=>p.id===propertyId&&p.experimentIds.includes(id));
         if(alreadyLinked)continue;
@@ -800,6 +825,23 @@ export async function runLocalAudit(
       // lead without a constructible invariant remains actionable and pending.
       const unresolvedAssessment=(detail?.unresolvedReasons||[]).filter(reason=>
         highRiskPending||!reason.startsWith("UNKNOWN_ASSERTION(no_supported_property)"));
+      const propertyObligations=new Map<string,{id:string;experimentIds:string[];sourceWitnesses:string[]}>();
+      for(const entry of scheduled){
+        const candidate=constructed.find(candidate=>candidate.path===entry.plan.path&&
+          candidate.selector===entry.plan.query&&candidate.hypothesis===entry.plan.hypothesis&&
+          JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
+        const witnesses=candidate?.witnesses.map(w=>
+          [w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))||[];
+        if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
+          witnesses.some(x=>!/\b[a-f0-9]{64}\b/.test(x)))continue;
+        const property=candidate?.securityProperty||entry.plan.hypothesis;
+        const id=candidate?.hypothesisId||createHash('sha256').update(JSON.stringify([
+          lead.id,property,witnesses])).digest('hex');
+        const prior=propertyObligations.get(id)||{id,experimentIds:[],sourceWitnesses:[]};
+        prior.experimentIds.push(entry.id);
+        prior.sourceWitnesses.push(...witnesses);
+        propertyObligations.set(id,prior);
+      }
       analysisProgressStore.recordAssessment(
         lead.id,
         detail?.decision.matchedHypotheses.map(x=>x.id)||[],
@@ -811,23 +853,9 @@ export async function runLocalAudit(
         scheduled.map(x=>x.id),
         detail?.closedLoop.steps.map(step=>({adapter:step.adapter,status:step.status,
           reason:step.reason,...(step.detail?{detail:step.detail}:{})}))||[],
-        scheduled.flatMap(entry=>{
-          const candidate=constructed.find(candidate=>
-            candidate.path===entry.plan.path && candidate.selector===entry.plan.query &&
-            candidate.hypothesis===entry.plan.hypothesis &&
-            JSON.stringify(candidate.sequence)===JSON.stringify(entry.plan.sequence));
-          const witnesses=candidate
-            ?candidate.witnesses.map(w=>[w.path,w.sourceSha256,w.start,w.end,w.symbol].join(':'))
-            :(inventoryEntry?[inventoryEntry.sourceEvidence]:[]);
-          // The target lead's own acquired source SHA must be witnessed; valid
-          // inherited/imported dependency witnesses retain their own 64-hex SHA.
-          if(!witnesses.length||!witnesses.some(x=>x.includes(lead.sourceSha256))||
-            witnesses.some(x=>!/\b[a-f0-9]{64}\b/.test(x)))return [];
-          const property=candidate?.securityProperty||entry.plan.hypothesis;
-          return [{id:createHash('sha256').update(JSON.stringify([
-              lead.id,property,witnesses])).digest('hex'),
-            experimentIds:[entry.id],sourceWitnesses:witnesses}];
-        }),
+        [...propertyObligations.values()].map(obligation=>({...obligation,
+          experimentIds:[...new Set(obligation.experimentIds)],
+          sourceWitnesses:[...new Set(obligation.sourceWitnesses)]})),
       );
       analysisProgressStore.markTerminalAssessment(lead.id,
         lead.state.kind==="assessed" ? lead.state.reason : undefined);
@@ -1180,7 +1208,10 @@ export async function runLocalAudit(
       if(!revision)await appendFile(logFile,'[CONTROLLER_SCENARIO_REVISION_UNAVAILABLE] '+
         JSON.stringify({path})+'\n');
       const pathLeads=(limits.staticLeads||[]).filter(l=>l.path===path);
-      const grounded=controllerGroundedSolidityOptions(path,source,menu,snapshots,revision,pathLeads,options);
+      const planningGraph=deterministicProgramGraph||buildProgramFactsGraph({sources:snapshots,
+        staticLeads:limits.staticLeads||[]},createHostFactsAdapters());
+      const grounded=controllerGroundedSolidityOptions(path,source,menu,snapshots,revision,
+        pathLeads,options,planningGraph);
       const roleCandidate=privilegedSolidityCandidates.get(path);
       if(roleCandidate){
         const separator=roleCandidate.selector.lastIndexOf('.');
@@ -1194,7 +1225,9 @@ export async function runLocalAudit(
           const built=constructSolidityExperiments({
             repositoryCommit:revision,targetPath:path,targetSelector:target.selector,
             sources:snapshots,declarations:menu,skipLegacy:true,
-            skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads:pathLeads
+            skipFinancialInvariants:options?.skipFinancialInvariants,staticLeads:pathLeads,
+            hypotheses:evaluateAnalysisLead(planningGraph,{leadId:`${path}:${target.selector}`,
+              path,selector:target.selector,sourceEvidence:`${path}:${target.selector}`}).matchedHypotheses,
           });
           if(built.ok&&built.experiments.length){
             const experiment=built.experiments[0];
@@ -1623,6 +1656,8 @@ export async function runLocalAudit(
             {sources:deterministicSourceSnapshots,staticLeads:limits.staticLeads||[]},
             createHostFactsAdapters(),
           );
+          hypothesisCache.clear();
+          generatedHypothesesCache=null;
           await appendFile(logFile,'[DETERMINISTIC_FACTS_GRAPH_BUILT] '+JSON.stringify({
             files:deterministicProgramGraph.byFile.size,
             symbols:deterministicProgramGraph.symbols.length,
@@ -1726,14 +1761,17 @@ export async function runLocalAudit(
               targetPath:lead.path,targetSelector:lead.selector,
               sources:deterministicSourceSnapshots,declarations:menu,
               skipLegacy:true,
+              hypotheses:hypothesesForLead(lead.path,lead.selector,lead.sourceEvidence),
             });
+            const sourceExperiments=built.ok?built.experiments:
+              built.partialExperiments||[];
             if(!built.ok){
-              const key=String(built.unresolvedCategory||built.code||"unknown");
+              const key=String(built.code||built.unresolvedCategory||"unknown");
               propertyConstructionFailures[key]=(propertyConstructionFailures[key]||0)+1;
-              continue;
             }
+            if(!sourceExperiments.length)continue;
             constructedLeadIds.add(lead.id);
-            for(const exp of built.experiments){
+            for(const exp of sourceExperiments){
               const name=exp.securityProperty.replace(/[:].*$/,"")
                 .replace(/\b[A-Za-z_]\w*\.[A-Za-z_]\w*(?:\([^)]*\))?.*$/,"")
                 .trim()||"other_source_witnessed_property";
@@ -2816,6 +2854,8 @@ export async function runLocalAudit(
               {sources:snapshots,staticLeads:limits.staticLeads||[]},
               createHostFactsAdapters(),
             );
+            hypothesisCache.clear();
+            generatedHypothesesCache=null;
           }
           let activeDeclarations:SolidityProbeDeclaration[]|undefined;
           if(activePacket?.path?.endsWith('.sol')){

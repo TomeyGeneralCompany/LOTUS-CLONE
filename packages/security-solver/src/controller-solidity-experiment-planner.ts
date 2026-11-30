@@ -9,6 +9,7 @@ import {canonicalElementaryAbiType} from './solidity-abi-types';
 import {posix} from 'node:path';
 import type {SolidityProbeDeclaration} from './solidity-probe-inputs';
 import type {SoliditySequence} from './solidity-sequence';
+import type {SecurityHypothesis, RelationalPropertyKind} from './deterministic/hypothesis-engine';
 import {sourceGroundedSolidityProbes} from './controller-solidity-security-probes';
 import {inheritedRoleConsumerImpactSequence} from './controller-solidity-consumer-impact';
 import {orderPreparation, type PreparationPrerequisite, type SourceWitness} from './controller-solidity-prerequisites';
@@ -116,11 +117,15 @@ export interface ConstructionInput {
   skipFinancialInvariants?:boolean;
   staticLeads?:readonly StaticLeadHint[];
   invariants?:readonly SourceInvariant[];
+  /** Explicit analysis obligations. When supplied, every returned experiment
+   * must implement one of these exact, source-witnessed hypotheses. */
+  hypotheses?:readonly SecurityHypothesis[];
   fixtureSearchCheckpoint?:FixtureSearchCheckpoint;
   fixtureSearchNodeBudget?:number;
 }
 export interface PreparedSecurityExperiment {
   version:1;id:string;language:'solidity';status:'constructed';
+  hypothesisId?:string;
   path:string;selector:string;hypothesis:string;securityProperty:string;
   witnesses:SourceWitness[];prerequisites:PreparationPrerequisite[];
   sequence:SoliditySequence;
@@ -5325,7 +5330,7 @@ function sourceFactoryDeterminismExperiments(
  * or deployment from outside the source manifest is admissible.
  */
 function sourceFactoryCloneExperiment(
-  candidate:{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]},
+  candidate:{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[];hypothesisId?:string},
   target:SourceSnapshot,contract:any,sources:ReadonlyMap<string,SourceSnapshot>
 ):typeof candidate {
   const sequence=candidate.sequence;
@@ -5606,7 +5611,16 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   catch{return {ok:false,code:'UNPARSEABLE_SOURCE',detail:input.targetPath};}
   const contract=(ast.children||[]).find((n:any)=>n.type==='ContractDefinition'&&n.name===contractName);
   if(!contract)return {ok:false,code:'TARGET_NOT_DECLARED',detail:input.targetSelector};
-  const choices:{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]}[]=[];
+  const choices:{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[];hypothesisId?:string}[]=[];
+  let invariantUnresolved: {category: InvariantUnresolvedCategory; reason: string} | null = null;
+  let fixtureSearchIncompleteReason:string|null=null;
+  let fixtureSearchCheckpoint:FixtureSearchCheckpoint|undefined;
+  // Relational hypotheses have a dedicated typed path below. Do not run the
+  // generic pattern catalog at all for them; direct hypotheses may use a
+  // category-specific source planner, but the hypothesis still gates output.
+  const needsDirectSourceBuilders=input.hypotheses===undefined||
+    input.hypotheses.some(hypothesis=>!hypothesis.relational);
+  if(needsDirectSourceBuilders){
   if(!input.skipLegacy) {
     // Preserve existing strict role-transition proof as first source of plans.
     const peers=[...indexed.values()].map(s=>({path:s.path,source:s.content}));
@@ -5683,9 +5697,6 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   // 3-stage financial-invariant pipeline: extract -> admit -> construct.
   // Runs alongside authorization probes because accounting conservation is a
   // distinct security property; refuses to fabricate when prerequisites fail.
-  let invariantUnresolved: {category: InvariantUnresolvedCategory; reason: string} | null = null;
-  let fixtureSearchIncompleteReason:string|null=null;
-  let fixtureSearchCheckpoint:FixtureSearchCheckpoint|undefined;
   const suppliedInvariant = (input.invariants || []).find(
     (inv) => inv.target === input.targetSelector && inv.sourceSha256 === target.sha256,
   );
@@ -5768,8 +5779,139 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     if(invariantUnresolved&&!choices.length)
       invariantUnresolved.reason=issues.slice(0,18).join('; ').slice(0,1500);
   }
+  }
+
+  const hypothesisFailures:string[]=[];
+  if(input.hypotheses!==undefined){
+    const inherited=resolveInheritance(target,contract,indexed).chain;
+    const hypothesisTargetMatches=(h:SecurityHypothesis)=>{
+      const selectorName=h.selector.slice(h.selector.lastIndexOf('.')+1);
+      if(selectorName.split('(')[0]!==method)return false;
+      const sourceContract=h.selector.slice(0,h.selector.lastIndexOf('.'));
+      return inherited.some(entry=>entry.snapshot.path===h.file&&entry.contract.name===sourceContract);
+    };
+    const direct=input.hypotheses.filter(h=>h.language==='solidity'&&hypothesisTargetMatches(h));
+    const bound:typeof choices=[];
+    const lineWitness=(file:string,line:number):SourceWitness|undefined=>{
+      const source=indexed.get(file);if(!source||line<1)return undefined;
+      let start=0;for(let current=1;current<line;current++){
+        const next=source.content.indexOf('\n',start);if(next<0)return undefined;start=next+1;
+      }
+      const end=source.content.indexOf('\n',start);
+      return {path:file,sourceSha256:source.sha256,start,
+        end:end<0?source.content.length:end+1,symbol:'hypothesis:'+input.targetSelector};
+    };
+    const compatibleFamily=(category:SecurityHypothesis['category'],property:string)=>{
+      const p=property.toLowerCase();
+      switch(category){
+        case 'privileged_primitive':return /privileged primitive|owner authority|role/i.test(p);
+        case 'minting':return /\bmint(?:ing)?\b|vesting|reward/i.test(p);
+        case 'value_extraction':return /extract|drain|unauthorized (?:eth|erc20)|fund outflow/i.test(p);
+        case 'reinitialization':return /re.initial|initializ|constructor takeover/i.test(p);
+        case 'access_control':return /authoriz|owner.gated|guard|role|ownership|operator rotation/i.test(p);
+        case 'accounting_invariant':return /financial|accounting|conservation|reward|share|supply/i.test(p);
+        default:return false;
+      }
+    };
+    const relationKindCompatible=(kind:RelationalPropertyKind,property:InvariantPropertyKind)=>
+      kind==='conservation'?property==='conservation':
+      kind==='supply-accounting'?property==='supply-accounting':
+      kind==='share-accounting'?property==='share-accounting':false;
+    for(const h of direct){
+      const hWitnesses=h.witnesses.flatMap(w=>{
+        const range=lineWitness(w.file,w.line);return range?[range]:[];
+      });
+      if(!hWitnesses.length){hypothesisFailures.push(h.id+':hypothesis_source_witness_unavailable');continue;}
+      if(h.relational){
+        const rel=h.relational;
+        if(!['conservation','supply-accounting','share-accounting'].includes(rel.propertyKind)){
+          hypothesisFailures.push(h.id+':no_typed_builder_for_'+rel.propertyKind);continue;
+        }
+        const targetFns=(contract.subNodes||[]).filter((fn:any)=>fn.type==='FunctionDefinition'&&
+          fn.name===method&&fn.body&&['public','external'].includes(fn.visibility));
+        const endpoints=rel.entrypoints.map(ep=>ep.slice(ep.lastIndexOf('.')+1));
+        const targetFn=targetFns.find((fn:any)=>endpoints.some(ep=>ep===canonicalFunctionIdentity(fn)||
+          ep===fn.name||ep.startsWith(fn.name+'(')));
+        const targetDeclaration=input.declarations.find(declaration=>
+          declaration.selector===input.targetSelector&&declaration.operation==='send');
+        const targetSignature=targetFn?canonicalFunctionIdentity(targetFn):
+          targetDeclaration?method+'('+targetDeclaration.inputs.join(',')+')':
+          rawMethod.includes('(')?rawMethod:undefined;
+        if(!targetSignature){hypothesisFailures.push(h.id+':hypothesis_target_abi_not_acquired');continue;}
+        const companionNames=endpoints.filter(ep=>ep!==targetSignature&&
+          ep!==targetFn?.name&&ep!==method);
+        const fixtureResult=enumerateSourceFixtureDependenciesDetailed(target,contract.name,
+          [...indexed.values()],{maxAlternatives:4096,maxSearchNodes:input.fixtureSearchNodeBudget??8192,
+            resume:input.fixtureSearchCheckpoint});
+        fixtureSearchCheckpoint=fixtureResult.checkpoint;
+        if(!fixtureResult.complete)fixtureSearchIncompleteReason=
+          `Hypothesis ${h.id} fixture enumeration is incomplete after ${fixtureResult.searchNodes} nodes; `+
+          `${fixtureResult.pendingSelections} selections remain unexplored`;
+        const fixtures=representativeFixtureGraphs(fixtureResult.alternatives)
+          .map(graph=>graph.implementationChoices);
+        if(!fixtures.length&&fixtureResult.complete)fixtures.push(undefined as any);
+        let count=0;
+        for(const companionName of companionNames){
+          const companionFns=(contract.subNodes||[]).filter((fn:any)=>fn.type==='FunctionDefinition'&&
+            fn.body&&['public','external'].includes(fn.visibility)&&
+            (companionName===canonicalFunctionIdentity(fn)||companionName===fn.name||
+             companionName.startsWith(fn.name+'(')));
+          const companionDeclaration=input.declarations.find(declaration=>
+            declaration.operation==='send'&&declaration.selector===
+              contractName+'.'+companionName.split('(')[0]);
+          const companionSignatures=[...new Set([
+            ...companionFns.map((fn:any)=>canonicalFunctionIdentity(fn)),
+            ...(companionName.includes('(')?[companionName]:[]),
+            ...(companionDeclaration?[companionName.split('(')[0]+'('+companionDeclaration.inputs.join(',')+')']:[]),
+          ])];
+          for(const companionSignature of companionSignatures)for(const fixture of fixtures){
+            const extracted=extractSourceInvariantDescriptor(target,contract,method,
+              input.declarations,indexed,companionSignature,targetSignature,fixture);
+            if(!extracted.ok||!relationKindCompatible(rel.propertyKind,extracted.invariant.propertyKind))continue;
+            const tp=extracted.invariant.transitionPlan;
+            const observations=[tp?.totalScalarGetter,tp?.balanceMappingGetter,
+              tp?.typedObservation?.getter,tp?.dynamicPositionObservation?.getter]
+              .filter((value):value is string=>Boolean(value));
+            if(rel.requiredObservations.some(required=>!observations.some(observation=>
+              observation===required||observation.endsWith('.'+required)||observation.includes(required))))continue;
+            const stateReadbacks=[...extracted.invariant.preState,...extracted.invariant.postState]
+              .map(state=>state.readback.replace(/\([^)]*\)$/,'').slice(
+                state.readback.replace(/\([^)]*\)$/,'').lastIndexOf('.')+1));
+            if(rel.stateDependencies.some(dependency=>{
+              const name=dependency.slice(dependency.lastIndexOf('.')+1);
+              return !stateReadbacks.includes(name);
+            }))continue;
+            const built=constructCoreInvariantExperiment(extracted.invariant,target,contract,
+              input.declarations,indexed);
+            if(!built)continue;
+            bound.push({hypothesis:h.statement+' Falsifier: '+h.falsification,
+              hypothesisId:h.id,property:'hypothesis '+rel.propertyKind+': '+built.property,
+              sequence:built.sequence,witnesses:[...built.witnesses,...hWitnesses]});
+            count++;
+          }
+        }
+        if(!count)hypothesisFailures.push(h.id+':relational_property_fixture_or_observation_not_constructible');
+        continue;
+      }
+      if(!['ready_for_experiment','guarded_control'].includes(h.disposition)){
+        hypothesisFailures.push(h.id+':hypothesis_disposition_'+h.disposition);continue;
+      }
+      const matching=choices.filter(c=>compatibleFamily(h.category,c.property)&&
+        c.witnesses.some(w=>w.path===input.targetPath&&w.sourceSha256===target.sha256&&
+          hWitnesses.some(hw=>hw.path===w.path&&hw.start>=w.start&&hw.end<=w.end)));
+      if(!matching.length){hypothesisFailures.push(h.id+':no_compatible_source_property_for_'+h.category);continue;}
+      for(const candidate of matching)bound.push({...candidate,hypothesisId:h.id,
+        hypothesis:h.statement+' Falsifier: '+h.falsification,
+        witnesses:[...candidate.witnesses,...hWitnesses]});
+    }
+    choices.splice(0,choices.length,...bound);
+    if(!direct.length)hypothesisFailures.push('no_matching_hypothesis_for_'+input.targetSelector);
+  }
 
   if (!choices.length) {
+    if(input.hypotheses!==undefined)return {ok:false,code:'HYPOTHESIS_CONSTRUCTION_UNSUPPORTED',
+      detail:(hypothesisFailures.slice(0,24).join('; ')||'No matched source hypothesis produced a compatible experiment').slice(0,3000),
+      unresolvedCategory:'no_supported_property'};
     const unresolvedCategory: InvariantUnresolvedCategory =
       invariantUnresolved?.category || 'no_supported_property';
     const isFinancialEntry = /^(?:deposit|withdraw|borrow|repay|mint|burn|redeem|swap|stake|unstake|claim|liquidate|flash|vest|fund|rebalance|harvest|compound)/i.test(input.targetSelector.split('.').pop() || '');
@@ -5800,16 +5942,21 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
       continue;
     }
     const payload={sourceCommit:input.repositoryCommit,path:input.targetPath,
-      selector:input.targetSelector,property:c.property,sequence:c.sequence};
+      selector:input.targetSelector,hypothesisId:c.hypothesisId||null,
+      property:c.property,sequence:c.sequence};
     const id=hash(JSON.stringify(payload));
     if(seen.has(id))continue;seen.add(id);
     out.push({version:1,id,language:'solidity',status:'constructed',
+      ...(c.hypothesisId?{hypothesisId:c.hypothesisId}:{}),
       path:input.targetPath,selector:input.targetSelector,
       hypothesis:c.hypothesis,securityProperty:c.property,witnesses:c.witnesses,
       prerequisites:graph.ordered,sequence:c.sequence});
   }
   const targetIsFinancialEntry=/^(?:deposit|withdraw|borrow|repay|mint|burn|redeem|swap|stake|unstake|claim|liquidate|flash|vest|fund|rebalance|harvest|compound)/i
     .test(input.targetSelector.split('.').pop()||'');
+  if(hypothesisFailures.length)return {ok:false,code:'HYPOTHESIS_CONSTRUCTION_INCOMPLETE',
+    detail:hypothesisFailures.slice(0,24).join('; ').slice(0,3000),
+    unresolvedCategory:'no_supported_property',partialExperiments:out,fixtureSearchCheckpoint};
   // A source-specialized xMPH property may carry its own complete, source-bound
   // preparation graph. In that case unrelated generic fixture alternatives
   // must not suppress the independently executable property. Keep exceptions

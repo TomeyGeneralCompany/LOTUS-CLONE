@@ -7,6 +7,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import {pythonRuntimeCommand} from "./python-runtime";
 import type {
   AdapterExtractionInput,
   AdapterExtractionResult,
@@ -44,7 +45,7 @@ function mapTreeSitterFact(rawKind: string, detail: string): { kind: ProgramFact
 
 export function isTreeSitterAvailable(): boolean {
   try {
-    execFileSync("python3", ["-c", "import tree_sitter"], { stdio: "ignore", timeout: 4000 });
+    execFileSync(pythonRuntimeCommand(), ["-c", "import tree_sitter"], { stdio: "ignore", timeout: 4000 });
     return true;
   } catch {
     return false;
@@ -63,7 +64,7 @@ export const treeSitterFactsAdapter: ProgramFactsAdapter = {
     if (!script) return { symbols: [], facts: [], edges: [] };
 
     try {
-      const stdout = execFileSync("python3", [script], {
+      const stdout = execFileSync(pythonRuntimeCommand(), [script], {
         input: JSON.stringify({ sources: supported.map((s) => ({ path: s.path, content: s.content })) }),
         encoding: "utf8",
         timeout: 15_000,

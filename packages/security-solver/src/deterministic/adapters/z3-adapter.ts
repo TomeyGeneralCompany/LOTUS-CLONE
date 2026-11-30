@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import {pythonRuntimeCommand} from "./python-runtime";
 import type { FactLanguage, ProgramFact } from "../program-facts";
 
 export interface Z3FeasibilityQuery {
@@ -40,7 +41,7 @@ function findScriptPath(): string | null {
 
 export function isZ3Available(): boolean {
   try {
-    execFileSync("python3", ["-c", "import z3"], { stdio: "ignore", timeout: 4000 });
+    execFileSync(pythonRuntimeCommand(), ["-c", "import z3"], { stdio: "ignore", timeout: 4000 });
     return true;
   } catch {
     try {
@@ -56,7 +57,7 @@ export function solveConstraintsWithZ3(query: Z3FeasibilityQuery): Z3Feasibility
   const script = findScriptPath();
   if (script) {
     try {
-      const stdout = execFileSync("python3", [script], {
+      const stdout = execFileSync(pythonRuntimeCommand(), [script], {
         input: JSON.stringify(query),
         encoding: "utf8",
         timeout: (query.timeoutMs ?? 3000) + 5000,

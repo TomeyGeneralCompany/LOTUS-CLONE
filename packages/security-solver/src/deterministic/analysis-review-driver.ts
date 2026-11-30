@@ -119,6 +119,7 @@ export interface DeterministicAuditTurnInput {
 
 export interface PreparedExperimentCandidate {
   id: string;
+  hypothesisId?:string;
   path: string;
   selector: string;
   hypothesis: string;
@@ -357,10 +358,19 @@ export function evaluateDeterministicAnalysisTurn(
       declarations: input.declarations,
       skipLegacy: false,
       staticLeads: input.staticLeads,
+      hypotheses: decision.matchedHypotheses,
     });
-    if (constructed.ok) {
-      for (const exp of constructed.experiments) {
-        if(exp.securityProperty.startsWith("financial ")){
+    const constructedExperiments=constructed.ok?constructed.experiments:
+      constructed.partialExperiments||[];
+    if(!constructed.ok){
+      const cat = constructed.unresolvedCategory ? `(${constructed.unresolvedCategory})` : "";
+      const detail = `${constructed.code}${cat}: ${constructed.detail}`;
+      if (constructed.unresolvedCategory) constructionUnresolvedCategories.push(constructed.unresolvedCategory);
+      constructionUnresolvedReasons.push(detail);
+      if (!unresolvedReasons.includes(detail)) unresolvedReasons.push(detail);
+    }
+    for (const exp of constructedExperiments) {
+        if(/financial|conservation|accounting/i.test(exp.securityProperty)){
           const original=input.sources.find(source=>source.path===exp.path);
           if(original){
             const propertyProbe=runPreparedFinancialFoundryProperty(original,exp);
@@ -376,6 +386,7 @@ export function evaluateDeterministicAnalysisTurn(
         const hypothesis = exp.hypothesis.slice(0, 600);
         experimentCandidates.push({
           id: exp.id,
+          hypothesisId:exp.hypothesisId,
           path: exp.path,
           selector: exp.selector,
           hypothesis,
@@ -384,17 +395,6 @@ export function evaluateDeterministicAnalysisTurn(
           witnesses: exp.witnesses,
           prerequisites: exp.prerequisites,
         });
-      }
-    } else {
-      const cat = constructed.unresolvedCategory ? `(${constructed.unresolvedCategory})` : "";
-      const detail = `${constructed.code}${cat}: ${constructed.detail}`;
-      if (constructed.unresolvedCategory) {
-        constructionUnresolvedCategories.push(constructed.unresolvedCategory);
-      }
-      constructionUnresolvedReasons.push(detail);
-      if (!unresolvedReasons.includes(detail)) {
-        unresolvedReasons.push(detail);
-      }
     }
   }
 

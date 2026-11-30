@@ -1037,6 +1037,35 @@ contract PrivateVault {
     }
     assert.ok(legacyExp && conservationExp, "withdraw must yield both legacy and conservation candidates");
 
+    const hypothesisGraph=buildProgramFactsGraph({sources});
+    const relation=generateRelationalHypotheses(hypothesisGraph).find(item=>
+      item.file===vaultPath&&item.propertyKind==='conservation'&&
+      item.entrypoints.includes('BuggyAccountingVault.withdraw'));
+    const boundHypothesis=generateHypotheses(hypothesisGraph).find(item=>
+      item.relational?.id===relation?.id&&item.selector==='BuggyAccountingVault.withdraw');
+    assert.ok(boundHypothesis,'ANALYZE must produce the exact relational hypothesis for the withdrawal lead');
+    const hypothesisBound=constructSolidityExperiments({
+      repositoryCommit:'c'.repeat(40),targetPath:vaultPath,
+      targetSelector:'BuggyAccountingVault.withdraw',sources,declarations:vaultDecls,
+      skipLegacy:true,hypotheses:[boundHypothesis!],
+    });
+    assert.equal(hypothesisBound.ok,true,
+      hypothesisBound.ok?'':`Hypothesis-driven construction failed: ${hypothesisBound.code}: ${hypothesisBound.detail}`);
+    assert.ok(hypothesisBound.ok&&hypothesisBound.experiments.length>0);
+    assert.ok(hypothesisBound.ok&&hypothesisBound.experiments.every(item=>
+      item.hypothesisId===boundHypothesis!.id),
+      'Every experiment must retain the identity of the source hypothesis that constructed it');
+    const unrelatedHypothesis={...boundHypothesis!,id:sha('unrelated-hypothesis'),
+      category:'static_triage' as const,relational:undefined};
+    const unrelatedPlan=constructSolidityExperiments({
+      repositoryCommit:'c'.repeat(40),targetPath:vaultPath,
+      targetSelector:'BuggyAccountingVault.withdraw',sources,declarations:vaultDecls,
+      skipLegacy:true,hypotheses:[unrelatedHypothesis],
+    });
+    assert.equal(unrelatedPlan.ok,false,
+      'A matching Solidity pattern must not stand in for a different hypothesis category');
+    assert.equal(!unrelatedPlan.ok&&unrelatedPlan.code,'HYPOTHESIS_CONSTRUCTION_UNSUPPORTED');
+
     const existingIds = new Set<string>([legacyExp!.id]);
     const discoverAction = driveDeterministicAuditTurn({
       stage: "ANALYZE",

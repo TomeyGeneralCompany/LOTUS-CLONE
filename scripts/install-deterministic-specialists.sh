@@ -92,11 +92,13 @@ attempt joern setup_joern
 export MYTHRIL_BIN="$ROOT/mythril/bin/myth"
 export JOERN_HOME="$(cat "$ROOT/joern-path.txt" 2>/dev/null || echo "$ROOT/joern")"
 export JAVAPARSER_JAR="$(cat "$ROOT/javaparser-path.txt" 2>/dev/null || echo "$ROOT/javaparser-core-3.26.3.jar")"
+export LOTUS_PYTHON="$ROOT/python/bin/python3"
 {
   printf 'export PATH=%q\n' "$ROOT/bin:$ROOT/python/bin:$HOME/.foundry/bin:$PATH"
   printf 'export MYTHRIL_BIN=%q\n' "$MYTHRIL_BIN"
   printf 'export JOERN_HOME=%q\n' "$JOERN_HOME"
   printf 'export JAVAPARSER_JAR=%q\n' "$JAVAPARSER_JAR"
+  printf 'export LOTUS_PYTHON=%q\n' "$LOTUS_PYTHON"
 } > "$ROOT/env.sh"
 echo "[SPECIALIST_VERSIONS]"
 python3 -m pip freeze 2>/dev/null | grep -E '^(libcst|z3-solver|tree-sitter)' || true

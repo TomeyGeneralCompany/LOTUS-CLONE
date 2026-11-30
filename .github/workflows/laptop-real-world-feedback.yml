@@ -49,6 +49,10 @@ jobs:
           npm install --prefix scripts/reproduction-runtime --ignore-scripts --no-audit --no-fund
           mkdir -p data/repair-feedback
           bash scripts/install-static-analysis.sh
+          # Semgrep is installed into the repository venv; make that venv
+          # visible both now and to later Actions steps.
+          export PATH="$GITHUB_WORKSPACE/.venv-static/bin:$PATH"
+          echo "$GITHUB_WORKSPACE/.venv-static/bin" >> "$GITHUB_PATH"
           echo "Installed local static analyzers (semgrep, slither, solc-0.8.30)" | tee -a data/repair-feedback/setup.log
           # Round 3: provision pinned, smoke-tested specialists on the actual laptop.
           # Keep the tool root isolated from the installed LOTUS and record failures.
@@ -61,14 +65,22 @@ jobs:
             exit 1
           fi
           source "$LOTUS_SPECIALIST_ROOT/env.sh"
-          # GitHub runs each step in a fresh shell; persist all specialist paths
-          # for the regression gate and the real investigation steps.
+          # Adapters must invoke the same isolated Python interpreter that
+          # received LibCST, Tree-sitter, and Z3. PATH alone can resolve the
+          # system Python first on a persistent self-hosted runner.
+          export LOTUS_PYTHON="$LOTUS_SPECIALIST_ROOT/python/bin/python3"
+          export PATH="$LOTUS_SPECIALIST_ROOT/bin:$LOTUS_SPECIALIST_ROOT/python/bin:$GITHUB_WORKSPACE/.venv-static/bin:$PATH"
+          echo "LOTUS_PYTHON=$LOTUS_PYTHON" >> "$GITHUB_ENV"
           echo "$LOTUS_SPECIALIST_ROOT/bin" >> "$GITHUB_PATH"
           echo "$LOTUS_SPECIALIST_ROOT/python/bin" >> "$GITHUB_PATH"
+          "$LOTUS_PYTHON" -c 'import libcst, z3, tree_sitter; assert z3.Solver().check() == z3.sat'
+          command -v semgrep
+          # GitHub runs each step in a fresh shell; persist all specialist paths
+          # for the regression gate and the real investigation steps.
           echo "MYTHRIL_BIN=$MYTHRIL_BIN" >> "$GITHUB_ENV"
           echo "JOERN_HOME=$JOERN_HOME" >> "$GITHUB_ENV"
           echo "JAVAPARSER_JAR=$JAVAPARSER_JAR" >> "$GITHUB_ENV"
-          npx tsx -e 'import { detectAvailableAdapters } from "./packages/security-solver/src/deterministic"; const caps = detectAvailableAdapters(); console.log(JSON.stringify({ available: caps.filter(c => c.availableOnHost).map(c => c.name), unavailable: caps.filter(c => !c.availableOnHost).map(c => c.name), adapters: caps }, null, 2));' | tee data/repair-feedback/host-capabilities.json | tee -a data/repair-feedback/setup.log
+          npx tsx -e 'import { detectAvailableAdapters } from "./packages/security-solver/src/deterministic"; const caps = detectAvailableAdapters(); console.log(JSON.stringify({ available: caps.filter(c => c.availableOnHost).map(c => c.name), unavailable: caps.filter(c => !c.availableOnHost).map(c => c.name), adapters: caps }, null, 2)); const required = new Set(["semgrep", "libcst", "tree-sitter", "z3"]); const missing = caps.filter(c => required.has(c.id) && !c.availableOnHost).map(c => c.id); if (missing.length) { console.error("REQUIRED_ADAPTERS_UNAVAILABLE=" + missing.join(",")); process.exit(1); }' | tee data/repair-feedback/host-capabilities.json | tee -a data/repair-feedback/setup.log
 
           # Preserve the actual setup failure instead of reporting a fabricated test exit code.
           # The runner is a systemd service: do not assume the interactive shell's
