@@ -2599,6 +2599,15 @@ function reachableAccountingFunctions(
       if(key!=='loc'&&key!=='range')walkCalls(value,out,depth+1);
     return out;
   };
+  const declaredNames=(node:any,out=new Set<string>(),depth=0):Set<string>=>{
+    if(!node||typeof node!=='object'||depth>64)return out;
+    if(Array.isArray(node)){for(const item of node)declaredNames(item,out,depth+1);return out;}
+    if(node.type==='VariableDeclaration'&&identifier.test(node.name||''))
+      out.add(String(node.name));
+    for(const [key,value] of Object.entries(node))
+      if(key!=='loc'&&key!=='range')declaredNames(value,out,depth+1);
+    return out;
+  };
   // The inherited function graph is finite, and visited prevents cycles.
   // Bindings are included in the visit identity because one helper can be
   // reached with distinct source-proven parameter forwarding.
@@ -2613,9 +2622,10 @@ function reachableAccountingFunctions(
     visited.add(visitKey);
     const raw=body(origin.content,fn),masked=maskNonCode(raw);
     let normalized=masked;
+    const shadowed=declaredNames(fn.body);
     for(const [formal,actual] of bindings){
       if(!identifier.test(formal)||
-        (!identifier.test(actual)&&actual!=="msg.sender"))continue;
+        (!identifier.test(actual)&&actual!=="msg.sender")||shadowed.has(formal))continue;
       normalized=normalized.replace(new RegExp('\\b'+formal+'\\b','g'),actual);
     }
     reachable.push({source:origin,fn,text:normalized});
