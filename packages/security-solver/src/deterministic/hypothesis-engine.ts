@@ -905,6 +905,7 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
     const category: HypothesisCategory = isFinancial ? "accounting_invariant" : "relational_state";
     const nonTokenFixturePrereqs = rel.fixturePrerequisites.filter((p) => !TOKEN_ONLY_FIXTURE_RE.test(p));
     const ready =
+      rel.observationScope !== "observable_projection" &&
       rel.propertyRequiredPrerequisites.length === 0 &&
       nonTokenFixturePrereqs.length === 0 &&
       rel.requiredObservations.length > 0;
@@ -917,7 +918,9 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
         line: epWitness?.line || 1,
         selector: ep,
         category,
-        priority: isFinancial ? (ready ? 91 : 76) : (ready ? 84 : 64),
+        priority: isFinancial
+          ? (ready ? 91 : rel.observationScope === "observable_projection" ? 75 : 76)
+          : (ready ? 84 : rel.observationScope === "observable_projection" ? 63 : 64),
         disposition: ready ? "ready_for_experiment" : "needs_deeper_analysis",
         statement: rel.expectedRelation,
         falsification: `Execute ordered sequence [${rel.entrypoints.join(" -> ")}] observing [${rel.requiredObservations.join(", ") || rel.stateDependencies.join(", ")}]; falsified if post-state satisfies the expected accounting/authorization relation.`,
