@@ -148,13 +148,37 @@ const identifier=/^[A-Za-z_]\w*$/;
 const ZERO_ADDRESS='0x0000000000000000000000000000000000000000';
 const ZERO_BYTES32='0x'+'00'.repeat(32);
 
-const astCache=new Map<string,any>();
+// Solidity ASTs are substantially larger than their source text. A count-only
+// cache retained up to 256 complete trees and made a multi-hour, source-wide
+// repair pass compete with the EVM runners for several gigabytes. Keep a small
+// byte-weighted LRU instead; unusually large files are parsed on demand and
+// left uncached so one source cannot evict the useful working set.
+const astCache=new Map<string,{ast:any;sourceBytes:number}>();
+let astCacheSourceBytes=0;
+const AST_CACHE_MAX_ENTRIES=64;
+const AST_CACHE_MAX_SOURCE_BYTES=12*1024*1024;
+const AST_CACHE_MAX_ENTRY_BYTES=512*1024;
 function parseAstCached(snapshot:SourceSnapshot):any {
   const cached=astCache.get(snapshot.sha256);
-  if(cached)return cached;
+  if(cached){
+    astCache.delete(snapshot.sha256);
+    astCache.set(snapshot.sha256,cached);
+    return cached.ast;
+  }
   const parsed=parse(snapshot.content,{range:true,loc:true});
-  if(astCache.size>=256)astCache.delete(astCache.keys().next().value!);
-  astCache.set(snapshot.sha256,parsed);
+  const sourceBytes=Buffer.byteLength(snapshot.content,"utf8");
+  if(sourceBytes>AST_CACHE_MAX_ENTRY_BYTES||sourceBytes>AST_CACHE_MAX_SOURCE_BYTES)
+    return parsed;
+  while(astCache.size>=AST_CACHE_MAX_ENTRIES||
+    astCacheSourceBytes+sourceBytes>AST_CACHE_MAX_SOURCE_BYTES){
+    const oldestKey=astCache.keys().next().value;
+    if(oldestKey===undefined)break;
+    const oldest=astCache.get(oldestKey)!;
+    astCache.delete(oldestKey);
+    astCacheSourceBytes-=oldest.sourceBytes;
+  }
+  astCache.set(snapshot.sha256,{ast:parsed,sourceBytes});
+  astCacheSourceBytes+=sourceBytes;
   return parsed;
 }
 const abiNodeOwner=new WeakMap<object,string>();
@@ -2531,12 +2555,17 @@ export function accountingTransitionPatterns(variable: string, field: string): {
     fieldDecrement:new RegExp(prefix+'\\[\\s*0\\s*\\]\\s*\\.\\s*'+escape(field)+'\\s*-='),
   };
 }
+interface ReachableAccountingFunction {source:SourceSnapshot;fn:any;text:string}
 /** Follow authenticated, inherited local source helpers without applying a
- * parent AST's byte offsets to the child's unrelated source text. */
-function reachableAccountingSource(
+ * parent AST's byte offsets to the child's unrelated source text. For a
+ * helper reached through an exact identifier argument, normalize its formal
+ * parameter to the caller's source parameter (or msg.sender). This admits
+ * common one-to-one forwarding helpers while refusing expressions whose
+ * value cannot be proven by this small deterministic dataflow pass. */
+function reachableAccountingFunctions(
   snapshot:SourceSnapshot,contract:any,seed:any,
   sources:ReadonlyMap<string,SourceSnapshot>
-):string {
+):ReachableAccountingFunction[] {
   const {chain}=resolveInheritance(snapshot,contract,sources);
   const byName=new Map<string,Array<{source:SourceSnapshot;fn:any}>>();
   const sourceOf=new Map<any,SourceSnapshot>();
@@ -2549,25 +2578,73 @@ function reachableAccountingSource(
       byName.set(fn.name,list);
     }
   }
-  const pending=[seed],visited=new Set<any>(),parts:string[]=[];
+  const pending:Array<{fn:any;bindings:Map<string,string>}>=
+    [{fn:seed,bindings:new Map()}];
+  const visited=new Set<string>(),reachable:ReachableAccountingFunction[]=[];
+  const maskNonCode=(value:string)=>value
+    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,match=>match.replace(/[^\n]/g,' '))
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,
+      match=>match.replace(/[^\n]/g,' '));
+  const expressionValue=(node:any,bindings:Map<string,string>):string|undefined=>{
+    if(node?.type==='Identifier'&&identifier.test(node.name||''))
+      return bindings.get(node.name)||String(node.name);
+    if(isMsgSender(node))return 'msg.sender';
+    return undefined;
+  };
+  const walkCalls=(node:any,out:any[]=[],depth=0):any[]=>{
+    if(!node||typeof node!=='object'||depth>64)return out;
+    if(Array.isArray(node)){for(const item of node)walkCalls(item,out,depth+1);return out;}
+    if(node.type==='FunctionCall'&&node.expression?.type==='Identifier')out.push(node);
+    for(const [key,value] of Object.entries(node))
+      if(key!=='loc'&&key!=='range')walkCalls(value,out,depth+1);
+    return out;
+  };
   // The inherited function graph is finite, and visited prevents cycles.
-  // Do not truncate source-derived accounting after a fixed number of helpers.
+  // Bindings are included in the visit identity because one helper can be
+  // reached with distinct source-proven parameter forwarding.
   while(pending.length){
-    const fn=pending.shift()!;
-    if(visited.has(fn))continue;
-    visited.add(fn);
+    const item=pending.shift()!,fn=item.fn,bindings=item.bindings;
     const origin=sourceOf.get(fn);
     if(!origin)continue; // no unverified cross-file text or synthetic helper
-    const text=body(origin.content,fn);parts.push(text);
-    for(const match of text.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)){
-      const candidates=byName.get(match[1])||[];
-      // Without parameter resolution, an overloaded helper is ambiguous.
-      // Never invent a particular call target based on the function name.
-      if(candidates.length===1&&!visited.has(candidates[0].fn))
-        pending.push(candidates[0].fn);
+    const visitKey=origin.path+":"+String((fn as any).id??
+      JSON.stringify((fn as any).range||[]))+"|"+
+      JSON.stringify([...bindings].sort(([a],[b])=>a.localeCompare(b)));
+    if(visited.has(visitKey))continue;
+    visited.add(visitKey);
+    const raw=body(origin.content,fn),masked=maskNonCode(raw);
+    let normalized=masked;
+    for(const [formal,actual] of bindings){
+      if(!identifier.test(formal)||
+        (!identifier.test(actual)&&actual!=="msg.sender"))continue;
+      normalized=normalized.replace(new RegExp('\\b'+formal+'\\b','g'),actual);
+    }
+    reachable.push({source:origin,fn,text:normalized});
+    for(const call of walkCalls(fn.body)){
+      const candidates=(byName.get(String(call.expression.name))||[])
+        .filter(entry=>(entry.fn.parameters||[]).length===(call.arguments||[]).length);
+      // Without one exact acquired declaration, an overloaded helper remains
+      // unresolved; no call is guessed from its name alone.
+      if(candidates.length!==1)continue;
+      const helper=candidates[0].fn,formals=helper.parameters||[];
+      const nextBindings=new Map<string,string>();
+      let exact=true;
+      for(let index=0;index<formals.length;index++){
+        const formal=String(formals[index].name||'');
+        const actual=expressionValue(call.arguments[index],bindings);
+        if(!identifier.test(formal)||!actual){exact=false;break;}
+        nextBindings.set(formal,actual);
+      }
+      if(exact)pending.push({fn:helper,bindings:nextBindings});
     }
   }
-  return parts.join("\n");
+  return reachable;
+}
+function reachableAccountingSource(
+  snapshot:SourceSnapshot,contract:any,seed:any,
+  sources:ReadonlyMap<string,SourceSnapshot>
+):string {
+  return reachableAccountingFunctions(snapshot,contract,seed,sources)
+    .map(entry=>entry.text).join("\n");
 }
 function accountingDirections(text:string,state:string):{increase:boolean;decrease:boolean}{
   if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(state))
@@ -3825,6 +3902,13 @@ function sourceScalarDeltaExperiments(
   const out:Array<{hypothesis:string;property:string;sequence:SoliditySequence;witnesses:SourceWitness[]}>=[];
   for(const fn of allNodes.filter(n=>n.type==='FunctionDefinition'&&n.body&&n.name===method&&
     ['public','external'].includes(n.visibility))){
+    // A source entrypoint often delegates the actual ledger write to an
+    // inherited/internal helper. Analyze the authenticated local call closure
+    // while retaining each helper as its own source witness.
+    const accountingClosure=reachableAccountingFunctions(snapshot,contract,fn,sources);
+    const closureWitnesses=accountingClosure.filter(entry=>entry.fn!==fn)
+      .map(entry=>witness(entry.source,entry.fn,
+        contract.name+'.'+canonicalFunctionIdentity(entry.fn)));
     const inputs=(fn.parameters||[]).map((p:any)=>canonicalAbiType(p.typeName));
     const amountParameters=(fn.parameters||[]).filter((p:any)=>
       /^uint(?:[0-9]{1,3})?$/.test(canonicalAbiType(p.typeName)||''));
@@ -3839,8 +3923,8 @@ function sourceScalarDeltaExperiments(
     const modifiers=(fn.modifiers||[]).map((m:any)=>String(m.name||''));
     if(modifiers.some((m:string)=>/(?:only|owner|admin|auth|role|minter|permission)/i.test(m)))continue;
     const fnSource=sourceForNode(fn);
-    const fnText=body(fnSource.content,fn)
-      .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,'');
+    const fnText=accountingClosure.map(entry=>entry.text)
+      .join('\n').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,'');
     // Other contract calls create additional fixture prerequisites. Refuse until
     // their actual implementations and preconditions have been connected.
     if(/\b(?!msg\b|block\b|abi\b)[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*\s*\(/.test(fnText)||
@@ -3910,6 +3994,7 @@ function sourceScalarDeltaExperiments(
             direction:'increase',sourceSha256:snapshot.sha256},
           steps},
         witnesses:[witness(fnSource,fn,contract.name+'.'+signature),
+          ...closureWitnesses,
           witness(stateSource,state,contract.name+'.'+state.name),
           ...(state.visibility==='public'?[]:(allNodes.filter((n:any)=>
             n.type==='FunctionDefinition'&&n.name===getter.split('(')[0]&&n.body)
@@ -3966,7 +4051,12 @@ function sourceMappingDeltaExperiments(
       d.selector===contract.name+'.'+fn.name&&d.operation==='send'&&
       JSON.stringify(d.inputs)===JSON.stringify(types)))continue;
     const fnSource=sourceForNode(fn);
-    const methodSource=body(fnSource.content,fn);
+    const accountingClosure=reachableAccountingFunctions(snapshot,contract,fn,sources);
+    const closureWitnesses=accountingClosure.filter(entry=>entry.fn!==fn)
+      .map(entry=>witness(entry.source,entry.fn,
+        contract.name+'.'+canonicalFunctionIdentity(entry.fn)));
+    const methodSource=accountingClosure.map(entry=>entry.text)
+      .join('\n');
     // Calls into an external protocol need a separately proven receiver and
     // preparation. Pure SafeMath operations on the same lvalue are allowed.
     if(/\b(?!msg\b|block\b|abi\b|SafeMath\b)[A-Za-z_]\w*\s*\.\s*(?!add\b|sub\b)[A-Za-z_]\w*\s*\(/.test(methodSource)||
@@ -4119,6 +4209,7 @@ function sourceMappingDeltaExperiments(
             steps},
           witnesses:[
             witness(fnSource,fn,contract.name+'.'+signature),
+              ...closureWitnesses,
             witness(sourceForNode(variable),variable,contract.name+'.'+variable.name)],
         });
       }

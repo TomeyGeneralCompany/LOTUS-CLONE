@@ -1384,6 +1384,36 @@ if(ledgerProof.ok){
     assert.equal(experiment!.sequence.steps[2].expect,'1000');
 }
 
+// A directly acquired entrypoint can forward its caller and amount through a
+// uniquely resolved internal helper. The mapped storage write remains bound
+// to those exact values, and the helper itself must remain a source witness.
+const forwardedLedgerSource=`pragma solidity ^0.8.20;
+contract ForwardedLedger {
+  mapping(address => uint256) public credits;
+  function credit(uint256 amount) external { _credit(msg.sender, amount); }
+  function _credit(address account, uint256 wad) internal {
+    credits[account] += wad;
+  }
+}`;
+const forwardedLedgerSnapshot={path:'contracts/ForwardedLedger.sol',
+  content:forwardedLedgerSource,
+  sha256:createHash('sha256').update(forwardedLedgerSource).digest('hex')};
+const forwardedLedgerPlan=constructSolidityExperiments({
+  repositoryCommit:'f'.repeat(40),targetPath:forwardedLedgerSnapshot.path,
+  targetSelector:'ForwardedLedger.credit',sources:[forwardedLedgerSnapshot],
+  declarations:[{selector:'ForwardedLedger.credit',operation:'send',inputs:['uint256']},
+    {selector:'ForwardedLedger.credits',operation:'call',inputs:['address']}],
+});
+assert.equal(forwardedLedgerPlan.ok,true,JSON.stringify(forwardedLedgerPlan));
+if(forwardedLedgerPlan.ok){
+  const experiment=forwardedLedgerPlan.experiments.find(x=>
+    x.securityProperty.includes('ForwardedLedger.credit(uint256)')&&
+    x.securityProperty.includes('credits'));
+  assert.ok(experiment,'An exact forwarded mapping update should construct a runnable experiment');
+  assert.ok(experiment!.witnesses.some(w=>w.symbol.startsWith('ForwardedLedger._credit(')),
+    'The helper body that performs the mapped write must be independently source-witnessed');
+}
+
 // A direct, literal fee formula is a separate source-derived scalar property;
 // its expected state change is computed with Solidity integer division.
 const feeFormulaSource=`pragma solidity ^0.8.20;
