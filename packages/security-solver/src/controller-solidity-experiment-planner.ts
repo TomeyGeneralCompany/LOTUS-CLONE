@@ -5618,8 +5618,11 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
   // Relational hypotheses have a dedicated typed path below. Do not run the
   // generic pattern catalog at all for them; direct hypotheses may use a
   // category-specific source planner, but the hypothesis still gates output.
-  const needsDirectSourceBuilders=input.hypotheses===undefined||
-    input.hypotheses.some(hypothesis=>!hypothesis.relational);
+  // Production construction is hypothesis-first. The broad catalog below is
+  // retained only for legacy callers that have no analysis obligation; when
+  // hypotheses are present, the typed dispatcher below chooses builders from
+  // each hypothesis rather than generating the whole catalog and filtering it.
+  const needsDirectSourceBuilders=input.hypotheses===undefined;
   if(needsDirectSourceBuilders){
   if(!input.skipLegacy) {
     // Preserve existing strict role-transition proof as first source of plans.
@@ -5779,6 +5782,88 @@ function constructSolidityExperimentsCore(input:ConstructionInput):ConstructionR
     if(invariantUnresolved&&!choices.length)
       invariantUnresolved.reason=issues.slice(0,18).join('; ').slice(0,1500);
   }
+  }
+
+  if(input.hypotheses!==undefined){
+    const append=(candidate:typeof choices[number]|null|undefined)=>{
+      if(candidate)choices.push(candidate);
+    };
+    const appendMany=(candidates:readonly (typeof choices[number])[])=>choices.push(...candidates);
+    for(const hypothesis of input.hypotheses){
+      if(hypothesis.language!=="solidity"||hypothesis.relational)continue;
+      if(!["ready_for_experiment","guarded_control"].includes(hypothesis.disposition))continue;
+      // The hypothesis family selects the source-to-sequence compiler. Each
+      // compiler still proves its own concrete AST/source prerequisites, and
+      // the binding pass below requires this hypothesis's own line witness.
+      switch(hypothesis.category){
+        case "privileged_primitive":
+          append(privilegedPrimitiveGuardExperiment(target,contract,method,indexed,input.declarations,input.staticLeads));
+          append(authorityTransferExperiment(target,contract,method,indexed,input.declarations));
+          append(broadenedAuthorizationExperiment(target,contract,method,indexed,input.declarations));
+          break;
+        case "minting":
+          append(unprotectedFundDrainOrMintExperiment(target,contract,method,indexed,input.declarations));
+          append(groundedVestingCreationExperiment(target,contract,method,input.declarations));
+          append(groundedShareAccountingExperiment(target,contract,method,input.declarations,indexed));
+          append(groundedXMphRewardUnlockExperiment(target,contract,method,input.declarations,indexed));
+          appendMany(sourceScalarDeltaExperiments(target,contract,method,input.declarations,indexed));
+          appendMany(sourceMappingDeltaExperiments(target,contract,method,input.declarations,indexed));
+          break;
+        case "value_extraction":
+          append(sourceBoundedFundingExperiment(target,contract,method,input.declarations));
+          append(unprotectedFundDrainOrMintExperiment(target,contract,method,indexed,input.declarations));
+          append(groundedVestingCreationExperiment(target,contract,method,input.declarations));
+          append(groundedShareAccountingExperiment(target,contract,method,input.declarations,indexed));
+          append(groundedXMphRewardUnlockExperiment(target,contract,method,input.declarations,indexed));
+          appendMany(sourcePairedScalarConservationExperiments(target,contract,method,input.declarations,indexed));
+          break;
+        case "reinitialization":
+          append(initializeGuardExperiment(target,contract,method,indexed,input.declarations));
+          append(reinitOrConstructorTakeoverExperiment(target,contract,method,indexed,input.declarations));
+          append(sourceInitializerReplayExperiment(target,contract,method,indexed,input.declarations));
+          appendMany(sourceFactoryDeterminismExperiments(target,contract,method,indexed,input.declarations));
+          break;
+        case "access_control":
+          append(guardedErc721BurnExperiment(target,contract,method,indexed,input.declarations));
+          append(guardedOperatorRotationExperiment(target,contract,method,input.declarations));
+          append(directOwnerExperiment(target,contract,input.declarations,method));
+          append(inheritedOwnerExperiment(target,contract,method,input.declarations,indexed));
+          append(broadenedAuthorizationExperiment(target,contract,method,indexed,input.declarations));
+          append(authorityTransferExperiment(target,contract,method,indexed,input.declarations));
+          append(privilegedPrimitiveGuardExperiment(target,contract,method,indexed,input.declarations,input.staticLeads));
+          append(initializeGuardExperiment(target,contract,method,indexed,input.declarations));
+          appendMany(sourceOwnerGuardedAssignmentExperiments(target,contract,method,input.declarations,indexed));
+          appendMany(sourceDirectAssignmentExperiments(target,contract,method,input.declarations,indexed));
+          appendMany(sourceInternalScalarSetterExperiments(target,contract,method,input.declarations,indexed));
+          appendMany(sourceInternalMappingSetterExperiments(target,contract,method,input.declarations,indexed));
+          appendMany(sourceStructOverrideExperiments(target,contract,method,input.declarations,indexed));
+          break;
+        case "accounting_invariant":
+          if(!input.skipFinancialInvariants){
+            const supplied=(input.invariants||[]).find(inv=>
+              inv.target===input.targetSelector&&inv.sourceSha256===target.sha256);
+            if(supplied){
+              append(constructCoreInvariantExperiment(supplied,target,contract,input.declarations,indexed));
+            }else{
+              append(groundedShareAccountingExperiment(target,contract,method,input.declarations,indexed));
+              append(groundedXMphRewardUnlockExperiment(target,contract,method,input.declarations,indexed));
+              appendMany(sourcePairedScalarConservationExperiments(target,contract,method,input.declarations,indexed));
+              appendMany(sourceScalarDeltaExperiments(target,contract,method,input.declarations,indexed));
+              appendMany(sourceMappingDeltaExperiments(target,contract,method,input.declarations,indexed));
+            }
+          }
+          break;
+        case "relational_state":
+        case "injection_html":
+        case "path_traversal":
+        case "command_or_eval":
+        case "deserialization":
+        case "sql_injection":
+        case "static_triage":
+          // These do not yet have a typed Solidity sequence compiler.
+          break;
+      }
+    }
   }
 
   const hypothesisFailures:string[]=[];

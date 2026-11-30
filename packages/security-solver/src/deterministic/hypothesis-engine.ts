@@ -544,21 +544,28 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
           Boolean(state.publicGetterInputs?.length);
       });
       if (observableStateDeps.length > 0 && observableStateDeps.length < stateDeps.length) {
+        let projectionKind = classifyRelationalProperty(observableStateDeps, stateVarSymbols);
+        if (projectionKind === "state-coupling" &&
+            sourceArithmeticDeps.some(state => observableStateDeps.includes(state))) {
+          projectionKind = "conservation";
+        }
+        if (!isFinancialRelationalKind(projectionKind)) continue;
         const observations = observableStateDeps.map((sv) => {
           const state = stateVarSymbols.get(sv)!;
           return state.returnType === "mapping" || state.returnType?.endsWith("[]")
             ? `${state.name}(${state.publicGetterInputs!.join(",")})`
             : `${state.name}()`;
         });
-        const projectionId = relationalId(pair.file, entryList, observableStateDeps, propertyKind);
+        const projectionId = relationalId(pair.file, entryList, observableStateDeps, projectionKind);
         if (!seen.has(projectionId)) {
           seen.add(projectionId);
           const projectionDependencies = [...new Set(fixturePrerequisites)].sort();
           results.push({
             ...fullHypothesis,
             id: projectionId,
+            propertyKind: projectionKind,
             stateDependencies: observableStateDeps,
-            expectedRelation: `Observable projection of ${expectedRelation} over [${observableStateDeps.join(", ")}]; this experiment does not establish the inaccessible portions of the complete relation.`,
+            expectedRelation: `The ${projectionKind} projection across [${entryList.join(" -> ")}] must satisfy its source-derived accounting relation over observable state [${observableStateDeps.join(", ")}]; this experiment does not establish the inaccessible portions of the complete relation.`,
             requiredObservations: [...new Set(observations)].sort(),
             propertyRequiredPrerequisites: [],
             unresolvedPrerequisites: projectionDependencies,
