@@ -200,7 +200,9 @@ export function detectAvailableAdapters(): AdapterAvailability[] {
       try {
         execFileSync(spec.probeCommand[0], spec.probeCommand.slice(1), {
           stdio: "ignore",
-          timeout: 2500,
+          // Semgrep's Python CLI can exceed the short probe budget on a cold
+          // self-hosted runner even when the executable is installed and on PATH.
+          timeout: spec.id === "semgrep" ? 15000 : 2500,
         });
         availableOnHost = true;
       } catch {
