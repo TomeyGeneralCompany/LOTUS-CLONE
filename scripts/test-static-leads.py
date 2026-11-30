@@ -9,6 +9,21 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
+    repository = root/'repository'
+    source = root/'source'
+    (repository/'node_modules').mkdir(parents=True)
+    (repository/'lib').mkdir()
+    source.mkdir()
+    command = []
+    module._append_repository_dependency_mounts(command, repository, source)
+    assert (source/'node_modules').is_dir(), 'nested bind mount target must be created before read-only /repo bind'
+    assert (source/'lib').is_dir(), 'all optional nested bind targets must be created'
+    assert command == [
+        '--ro-bind', str((repository/'node_modules').resolve()), '/repo/node_modules',
+        '--ro-bind', str((repository/'lib').resolve()), '/repo/lib',
+    ], command
+with tempfile.TemporaryDirectory() as temp:
+    root = Path(temp)
     (root/'example.py').write_text('def render(value):\n    return "<p>" + value + "</p>"\n')
     (root/'dynamic.py').write_text('def calculate(value):\n    return eval(value)\n')
     (root/'dynamic.js').write_text('const input = new URLSearchParams(location.search).get("input");\neval(input);\n')

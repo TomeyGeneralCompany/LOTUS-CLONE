@@ -186,6 +186,19 @@ def _prepare_slither_locked_imports(repository, source, sol_targets):
         return
 
 
+def _append_repository_dependency_mounts(command, repository, source):
+    """Bind optional repository dependencies only after creating read-only mount targets."""
+    for name in ('node_modules', 'lib'):
+        dependency = repository / name
+        target = source / name
+        if (dependency.is_dir() and not dependency.is_symlink()
+                and dependency.resolve().is_relative_to(repository) and not target.exists()):
+            # /repo is already bound read-only in bubblewrap. The mountpoint must
+            # exist in the host-side source tree before bwrap attempts the nested bind.
+            target.mkdir(parents=True, exist_ok=True)
+            command.extend(['--ro-bind', str(dependency.resolve()), '/repo/' + name])
+
+
 def detect_solc_pkg(source_text):
     """Return pinned reproduction-runtime solc package matching pragma."""
     match = re.search(r'\bpragma\s+solidity\s+([^;]+);', source_text)
@@ -311,11 +324,7 @@ def analyze(repository, engine, target=None, targets=None):
             elif target:
                 pre_targets = [target]
             _prepare_slither_locked_imports(repository, source, pre_targets)
-        # Bind untracked node_modules / lib from repository for Solidity import resolution
-        for dep_dir_name in ('node_modules', 'lib'):
-            dep_dir = repository / dep_dir_name
-            if dep_dir.is_dir() and not dep_dir.is_symlink() and dep_dir.resolve().is_relative_to(repository) and not (source / dep_dir_name).exists():
-                base_command += ['--ro-bind', str(dep_dir.resolve()), '/repo/' + dep_dir_name]
+        _append_repository_dependency_mounts(base_command, repository, source)
 
         base_command += [
             '--ro-bind', str(wrapper_dir), '/solc-wrapper',
