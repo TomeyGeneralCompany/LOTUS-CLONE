@@ -5,7 +5,7 @@
  */
 import 'dotenv/config';
 import {mkdirSync, writeFileSync, readdirSync, statSync, readFileSync, openSync, readSync, closeSync} from 'node:fs';
-import {advanceBountyProgress,consumeTelemetryChunk,idleBountyExpired,latestModelLifecycleEvent,pickLatestProgressEvent,type BountyProgress} from './one-bounty-progress';
+import {advanceBountyProgress,consumeTelemetryChunk,idleBountyExpired,latestModelLifecycleEvent,pickLatestProgressEvent,selectCurrentBountyLog,type BountyProgress} from './one-bounty-progress';
 import {join, resolve} from 'node:path';
 import {eq} from 'drizzle-orm';
 import {ensureOneBountyDeterministicEngine} from './one-bounty-settings';
@@ -162,20 +162,17 @@ async function main() {
       const status=JSON.parse(readFileSync(join(root,'data','security-solver-status.json'),'utf8'));
       if(status.active&&status.programId===program.id)stage=String(status.stage||'hunting');
     }catch {}
-    let file=progress.logPath;
-    if(stage==='reviewing'&&file?.includes('/local-hunt-'))file=null;
+    let file:string|null=null;
     let bytes:number|undefined;
     try {
       const logs=join(root,'data','logs');
-      if(!file) {
-        let newest=startedAt-1000;
-        for(const name of readdirSync(logs)) {
-          if(!(stage==='reviewing'?/^local-review-[^/]+\.log$/:/^local-hunt-[a-f0-9]+\.log$/).test(name))continue;
-          const path=join(logs,name);
-          const stamp=statSync(path).mtimeMs;
-          if(stamp>newest){file=path;newest=stamp;}
-        }
-      }
+      const candidates=readdirSync(logs).flatMap(name=>{
+        const path=join(logs,name);
+        try {
+          return [{name,path,modifiedAt:statSync(path).mtimeMs}];
+        }catch{return [];}
+      });
+      file=selectCurrentBountyLog(candidates,stage,startedAt);
       if(file)bytes=statSync(file).size;
     }catch {}
     const prior=progress;

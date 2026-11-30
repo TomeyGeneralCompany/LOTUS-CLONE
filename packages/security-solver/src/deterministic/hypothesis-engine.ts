@@ -8,6 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import {summarizeEntrypointEffects} from "./entrypoint-effects";
+import {canonicalElementaryAbiType} from "../solidity-abi-types";
 import type {
   FactLanguage,
   ProgramFact,
@@ -56,6 +57,9 @@ export interface RelationalHypothesis {
   unrelatedUnresolvedCalls: string[];
   /** Combined property + fixture prerequisites (excludes unrelated unresolved calls). */
   unresolvedPrerequisites: string[];
+  /** A visible projection is a separate obligation and never discharges its parent. */
+  observationScope?: "complete" | "observable_projection";
+  projectionOf?: string;
 }
 
 export type HypothesisDisposition =
@@ -144,8 +148,25 @@ const FIXTURE_CALL_TARGET_RE =
 const TOKEN_ONLY_FIXTURE_RE =
   /(?:^|:)(?:ERC20|IERC20|SafeERC20|token|stablecoin|underlying|asset)(?:\.(?:transfer|transferFrom|safeTransfer|safeTransferFrom|approve|safeApprove|safeIncreaseAllowance|safeDecreaseAllowance|balanceOf|allowance))?$/i;
 
-function isAccountingStateVar(stateVar: string): boolean {
+function isNonNumericAddressOrConfigType(
+  stateVar: string,
+  stateVarSymbols?: ReadonlyMap<string, ProgramSymbol>,
+): boolean {
+  const rt = stateVarSymbols?.get(stateVar)?.returnType?.trim();
+  if (!rt) return false;
+  // Only integer counters and mappings can represent numeric financial accounting state.
+  // An `address public rewards` or contract reference is configuration/recipient state.
+  return canonicalElementaryAbiType(rt)===null&&rt!=='mapping';
+}
+
+function isAccountingStateVar(
+  stateVar: string,
+  stateVarSymbols?: ReadonlyMap<string, ProgramSymbol>,
+): boolean {
   if (CONFIG_OR_ADDRESS_STATE_RE.test(stateVar) || ROLE_STATE_RE.test(stateVar)) {
+    return false;
+  }
+  if (isNonNumericAddressOrConfigType(stateVar, stateVarSymbols)) {
     return false;
   }
   return (
@@ -156,8 +177,11 @@ function isAccountingStateVar(stateVar: string): boolean {
   );
 }
 
-function classifyRelationalProperty(stateVars: readonly string[]): RelationalPropertyKind {
-  const accountingVars = stateVars.filter(isAccountingStateVar);
+function classifyRelationalProperty(
+  stateVars: readonly string[],
+  stateVarSymbols?: ReadonlyMap<string, ProgramSymbol>,
+): RelationalPropertyKind {
+  const accountingVars = stateVars.filter((v) => isAccountingStateVar(v, stateVarSymbols));
   if (accountingVars.some((v) => INTEREST_STATE_RE.test(v))) return "interest-accrual";
   if (accountingVars.some((v) => SHARE_STATE_RE.test(v))) return "share-accounting";
   if (accountingVars.some((v) => SUPPLY_STATE_RE.test(v))) return "supply-accounting";
@@ -385,10 +409,26 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
 
   for (const pair of pairStates.values()) {
     const rawStateDeps = [...pair.vars].sort();
-    const accountingDeps = rawStateDeps.filter(isAccountingStateVar);
+    const sourceArithmeticDeps=rawStateDeps.filter(v=>{
+      const symbol=stateVarSymbols.get(v);
+      const type=symbol?.returnType?.trim()||"";
+      if(canonicalElementaryAbiType(type)===null&&type!=='mapping')return false;
+      return (stateWriters.get(v)||[]).some(write=>
+        (write.fn===pair.a||write.fn===pair.b)&&
+        ["+=","-=","++","--"].includes(write.operator||""));
+    });
+    const accountingDeps = rawStateDeps.filter((v) =>
+      isAccountingStateVar(v, stateVarSymbols)||sourceArithmeticDeps.includes(v));
     const roleDeps = rawStateDeps.filter((v) => ROLE_STATE_RE.test(v));
-    const nonConfigDeps = rawStateDeps.filter((v) => !CONFIG_OR_ADDRESS_STATE_RE.test(v));
-    const propertyKind = classifyRelationalProperty(rawStateDeps);
+    const nonConfigDeps = rawStateDeps.filter(
+      (v) => !CONFIG_OR_ADDRESS_STATE_RE.test(v) && !isNonNumericAddressOrConfigType(v, stateVarSymbols),
+    );
+    let propertyKind = classifyRelationalProperty(rawStateDeps, stateVarSymbols);
+    // A source-witnessed arithmetic mutation of a numeric or mapping state
+    // variable is accounting evidence even when the author chose a domain-
+    // specific name outside the controller's conventional name dictionary.
+    if(propertyKind==="state-coupling"&&sourceArithmeticDeps.length)
+      propertyKind="conservation";
     const isFinancial = isFinancialRelationalKind(propertyKind);
 
     // Do not elevate ordinary configuration/address references (e.g. initialize + withdraw
@@ -427,8 +467,11 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
     for (const sv of stateDeps) {
       const svSym = stateVarSymbols.get(sv);
       if (svSym?.visibility === "public") {
-        const getterSig = svSym.returnType === "mapping" ? `${svSym.name}(address)` : `${svSym.name}()`;
-        requiredObservations.push(getterSig);
+        if(svSym.returnType==="mapping"||svSym.returnType?.endsWith("[]")){
+          const inputs=svSym.publicGetterInputs;
+          if(inputs?.length)requiredObservations.push(`${svSym.name}(${inputs.join(",")})`);
+          else propertyRequiredPrerequisites.push(`unsupported_public_getter_inputs:${sv}`);
+        }else requiredObservations.push(`${svSym.name}()`);
       } else {
         propertyRequiredPrerequisites.push(`missing_public_getter:${sv}`);
       }
@@ -471,7 +514,7 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
                 ? `Unauthorized mutation via ${entryList[0]} must not satisfy privilege guard consumed by ${entryList[1]} on [${stateDeps.join(", ")}].`
                 : `Ordered interaction ${entryList.join(" -> ")} must preserve state consistency across [${stateDeps.join(", ")}].`;
 
-    results.push({
+    const fullHypothesis: RelationalHypothesis = {
       id,
       file: pair.file,
       language: symbolByQualified.get(pair.a)?.language || "solidity",
@@ -485,7 +528,53 @@ export function generateRelationalHypotheses(graph: ProgramFactsGraph): Relation
       fixturePrerequisites: [...new Set(fixturePrerequisites)].sort(),
       unrelatedUnresolvedCalls: [...new Set(unrelatedUnresolvedCalls)].sort(),
       unresolvedPrerequisites,
-    });
+      observationScope: "complete",
+    };
+    results.push(fullHypothesis);
+
+    // Keep an inaccessible state variable from suppressing a separately
+    // observable accounting property. This is a distinct, explicitly scoped
+    // hypothesis over the public projection; it never claims to prove the
+    // complete parent relation or make the hidden state observable.
+    if (isFinancial && propertyRequiredPrerequisites.length > 0) {
+      const observableStateDeps = stateDeps.filter((sv) => {
+        const state = stateVarSymbols.get(sv);
+        if (state?.visibility !== "public") return false;
+        return state.returnType !== "mapping" && !state.returnType?.endsWith("[]") ||
+          Boolean(state.publicGetterInputs?.length);
+      });
+      if (observableStateDeps.length > 0 && observableStateDeps.length < stateDeps.length) {
+        let projectionKind = classifyRelationalProperty(observableStateDeps, stateVarSymbols);
+        if (projectionKind === "state-coupling" &&
+            sourceArithmeticDeps.some(state => observableStateDeps.includes(state))) {
+          projectionKind = "conservation";
+        }
+        if (!isFinancialRelationalKind(projectionKind)) continue;
+        const observations = observableStateDeps.map((sv) => {
+          const state = stateVarSymbols.get(sv)!;
+          return state.returnType === "mapping" || state.returnType?.endsWith("[]")
+            ? `${state.name}(${state.publicGetterInputs!.join(",")})`
+            : `${state.name}()`;
+        });
+        const projectionId = relationalId(pair.file, entryList, observableStateDeps, projectionKind);
+        if (!seen.has(projectionId)) {
+          seen.add(projectionId);
+          const projectionDependencies = [...new Set(fixturePrerequisites)].sort();
+          results.push({
+            ...fullHypothesis,
+            id: projectionId,
+            propertyKind: projectionKind,
+            stateDependencies: observableStateDeps,
+            expectedRelation: `The ${projectionKind} projection across [${entryList.join(" -> ")}] must satisfy its source-derived accounting relation over observable state [${observableStateDeps.join(", ")}]; this experiment does not establish the inaccessible portions of the complete relation.`,
+            requiredObservations: [...new Set(observations)].sort(),
+            propertyRequiredPrerequisites: [],
+            unresolvedPrerequisites: projectionDependencies,
+            observationScope: "observable_projection",
+            projectionOf: id,
+          });
+        }
+      }
+    }
   }
 
   results.sort(
@@ -680,6 +769,36 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
       });
     }
 
+    // 5b. Guarded public state writes are experiment targets too. The graph
+    // records a concrete caller guard and state-write witness; the planner
+    // then has to compile and execute the exact unauthorized/authorized path.
+    // Without this hypothesis, a valid guarded source transition never reaches
+    // the source-bound experiment compiler.
+    const guardedStateWrites = symFacts.filter((f) => f.kind === "state_write");
+    const authGuardFacts = symFacts.filter((f) => f.kind === "auth_guard");
+    if (hasAuthGuard && guardedStateWrites.length && authGuardFacts.length) {
+      const variables = [...new Set(guardedStateWrites.flatMap((f) =>
+        (f.metadata?.variables as string[] | undefined) || []))].sort();
+      const guard = authGuardFacts[0];
+      const write = guardedStateWrites[0];
+      pushUnique({
+        id: hypothesisId(sym.file, sym.qualifiedName, "access_control"),
+        language: sym.language,
+        file: sym.file,
+        line: write.line || guard.line || sym.line,
+        selector: sym.qualifiedName,
+        category: "access_control",
+        priority: Math.min(90, 62 + staticBoost),
+        disposition: "guarded_control",
+        statement: `Source guard on ${sym.qualifiedName} must reject unauthorized callers while allowing the guarded state transition (${variables.join(", ")}).`,
+        falsification: `Replay ${sym.qualifiedName} as an unauthorized caller and as the authorized caller; falsified if the unauthorized call changes ${variables.join(", ")} or the authorized write cannot occur.`,
+        rationale: `${sym.file}:${write.line || sym.line} records the state write and ${sym.file}:${guard.line || sym.line} records the detected caller guard; the experiment must verify the exact source semantics.`,
+        recommendedProbeKind: sym.language === "solidity" ? "solidity_sequence" : undefined,
+        recommendedAdapters: ["solidity-ast", "slither", "foundry"],
+        witnesses: [...authGuardFacts, ...guardedStateWrites].map(toWitness),
+      });
+    }
+
     // 6. HTML reflection sinks (JS / Python / Java)
     const htmlSinks = symFacts.filter((f) => f.kind === "sink_html");
     if (htmlSinks.length) {
@@ -823,6 +942,7 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
     const category: HypothesisCategory = isFinancial ? "accounting_invariant" : "relational_state";
     const nonTokenFixturePrereqs = rel.fixturePrerequisites.filter((p) => !TOKEN_ONLY_FIXTURE_RE.test(p));
     const ready =
+      rel.observationScope !== "observable_projection" &&
       rel.propertyRequiredPrerequisites.length === 0 &&
       nonTokenFixturePrereqs.length === 0 &&
       rel.requiredObservations.length > 0;
@@ -835,7 +955,9 @@ export function generateHypotheses(graph: ProgramFactsGraph): SecurityHypothesis
         line: epWitness?.line || 1,
         selector: ep,
         category,
-        priority: isFinancial ? (ready ? 91 : 76) : (ready ? 84 : 64),
+        priority: isFinancial
+          ? (ready ? 91 : rel.observationScope === "observable_projection" ? 75 : 76)
+          : (ready ? 84 : rel.observationScope === "observable_projection" ? 63 : 64),
         disposition: ready ? "ready_for_experiment" : "needs_deeper_analysis",
         statement: rel.expectedRelation,
         falsification: `Execute ordered sequence [${rel.entrypoints.join(" -> ")}] observing [${rel.requiredObservations.join(", ") || rel.stateDependencies.join(", ")}]; falsified if post-state satisfies the expected accounting/authorization relation.`,

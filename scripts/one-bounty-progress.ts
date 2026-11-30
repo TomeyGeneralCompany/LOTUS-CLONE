@@ -8,7 +8,27 @@ export interface BountyProgress {
   stage:string;
 }
 
-const ACTION_EVENT_RE=/^\[(?:ACQUISITION_[A-Z0-9_]+|CAPABILITY_[A-Z0-9_]+|STATIC_LEADS|SOURCE_MAP|INDEX_COMPLETE|STAGE_UNLOCK|STAGE_READ_CURSOR|STAGE_TERMINAL|ANALYSIS_[A-Z0-9_]+|INDEXED_[A-Z0-9_]+|READ_COMPLETE|ANALYSIS_COMPLETE|STAGED_EXPERIMENT_RESULT|EXPERIMENT_COMPLETE|REVIEW_COMPLETE|REPORT_COMPLETE|MODEL_START|MODEL_ACTION|CONTROLLER_[A-Z0-9_]+|ACTION|READ_OK|GUIDED_SOURCE_PROBE|PROBE_[A-Z0-9_]+|EVIDENCE_ONLY_REVIEW_[A-Z0-9_]+|ACTION_REJECTED|WORKFLOW_REJECTED|STAGE_ACTION_REJECTED|FINAL_[A-Z0-9_]+|REPEATED_READ_BLOCKED|STAGE_CONTROLLER_NO_PROGRESS|AUDIT_NO_PROGRESS_TERMINATED|INITIAL_SOURCE_[A-Z0-9_]+|ALLOWANCE_EXTENDED|TOOL)\]/;
+export interface BountyLogCandidate {
+  name:string;
+  path:string;
+  modifiedAt:number;
+}
+
+/** Select the newest activity log created for this run and stage.
+ * Existing logs from previous hunts must never pin the watchdog to a stale file.
+ */
+export function selectCurrentBountyLog(
+  candidates:BountyLogCandidate[],
+  stage:string,
+  startedAt:number
+):string|null {
+  const pattern=stage==='reviewing'?/^local-review-[^/]+\.log$/:/^local-hunt-[a-f0-9]+\.log$/;
+  return candidates
+    .filter(candidate=>candidate.modifiedAt>=startedAt-1000&&pattern.test(candidate.name))
+    .sort((a,b)=>b.modifiedAt-a.modifiedAt)[0]?.path ?? null;
+}
+
+const ACTION_EVENT_RE=/^\[(?:ACQUISITION_[A-Z0-9_]+|CAPABILITY_[A-Z0-9_]+|STATIC_LEADS|SOURCE_MAP|INDEX_COMPLETE|STAGE_UNLOCK|STAGE_READ_CURSOR|STAGE_TERMINAL|ANALYSIS_[A-Z0-9_]+|INDEXED_[A-Z0-9_]+|READ_COMPLETE|ANALYSIS_COMPLETE|STAGED_EXPERIMENT_RESULT|EXPERIMENT_[A-Z0-9_]+|REVIEW_COMPLETE|REPORT_COMPLETE|MODEL_START|MODEL_ACTION|CONTROLLER_[A-Z0-9_]+|ACTION|READ_OK|GUIDED_SOURCE_PROBE|PROBE_[A-Z0-9_]+|EVIDENCE_ONLY_REVIEW_[A-Z0-9_]+|ACTION_REJECTED|WORKFLOW_REJECTED|STAGE_ACTION_REJECTED|FINAL_[A-Z0-9_]+|REPEATED_READ_BLOCKED|STAGE_CONTROLLER_NO_PROGRESS|AUDIT_NO_PROGRESS_TERMINATED|INITIAL_SOURCE_[A-Z0-9_]+|ALLOWANCE_EXTENDED|TOOL)\]/;
 const HEARTBEAT_FALLBACK_RE=/^\[(?:OLLAMA|MODEL_PROGRESS)\]/;
 
 function sanitizeTelemetryLine(line:string,maxLength=240):string {
@@ -97,7 +117,7 @@ export function advanceBountyProgress(previous:BountyProgress,now:number,
   observation:{logPath?:string|null;logBytes?:number;stage?:string}):BountyProgress {
   let changed=false;
   const next={...previous};
-  if(typeof observation.logPath==='string'&&observation.logPath!==previous.logPath){
+  if(observation.logPath!==undefined&&observation.logPath!==previous.logPath){
     next.logPath=observation.logPath;
     next.logBytes=0;
     changed=true;

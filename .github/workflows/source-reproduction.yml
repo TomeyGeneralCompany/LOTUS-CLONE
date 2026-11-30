@@ -33,6 +33,14 @@ jobs:
           npm install --prefix scripts/reproduction-runtime --ignore-scripts --no-audit --no-fund
       - name: Install application dependencies for workflow integration
         run: npm ci
+      # Indexed independent-review runs collect static leads as part of the
+      # source-to-hypothesis graph. Provision their pinned executables before
+      # the first real controller investigation, not after the controller has
+      # already recorded every scanner as unavailable.
+      - name: Install pinned local static analyzers before controller runs
+        run: bash scripts/install-static-analysis.sh
+      - name: Regress strict Solidity verifier ABI evidence transport
+        run: node --import tsx scripts/test-source-reproduction-abi-diagnostics.ts
       - name: Verify actual stateful session execution and independent replay
         run: node --import tsx scripts/test-source-probe-session.ts --isolated
       - name: Test controller cold-memory archive integrity
@@ -43,6 +51,8 @@ jobs:
         run: npx tsx scripts/test-controller-solidity-experiment-planner.ts
       - name: Test local Solidity transaction executor
         run: node scripts/test-solidity-sequence.cjs
+      - name: Verify independent source-derived accounting EVM oracles
+        run: node --import tsx scripts/test-source-derived-properties-evm.ts
       - name: Compile and execute exact Solidity 0.8.4 alongside supported versions
         run: node --import tsx scripts/test-multi-version-solidity.ts
       - name: Replay 2000-file Python and Java entry-to-sink routes in isolated runtimes
@@ -135,8 +145,6 @@ jobs:
         run: node --import tsx scripts/test-controller-full-source-index.ts
       - name: Regress shared risk ranking over 2,000-source Crucible challenges
         run: node --import tsx scripts/test-crucible-polyglot-risk-ranking.ts
-      - name: Install pinned local static analyzers
-        run: bash scripts/install-static-analysis.sh
       - name: Verify vendored upstream rules and positive/negative fixtures
         run: |
           python3 scripts/check-vendored-rules.py

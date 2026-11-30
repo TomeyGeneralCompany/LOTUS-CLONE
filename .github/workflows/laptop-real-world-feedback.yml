@@ -4,6 +4,7 @@ on:
     branches:
       - main
       - repair/dossier-full-experiment-engine
+      - repair/post13-source-grounded-completion
   workflow_dispatch:
 
 permissions:
@@ -13,7 +14,8 @@ permissions:
 
 concurrency:
   group: lotus-laptop-feedback-${{ github.ref_name }}
-  cancel-in-progress: ${{ github.ref_name != 'main' }}
+  # A PR update must not terminate an active multi-hour laptop qualification.
+  cancel-in-progress: false
 
 jobs:
   laptop:
@@ -47,6 +49,10 @@ jobs:
           npm install --prefix scripts/reproduction-runtime --ignore-scripts --no-audit --no-fund
           mkdir -p data/repair-feedback
           bash scripts/install-static-analysis.sh
+          # Semgrep is installed into the repository venv; make that venv
+          # visible both now and to later Actions steps.
+          export PATH="$GITHUB_WORKSPACE/.venv-static/bin:$PATH"
+          echo "$GITHUB_WORKSPACE/.venv-static/bin" >> "$GITHUB_PATH"
           echo "Installed local static analyzers (semgrep, slither, solc-0.8.30)" | tee -a data/repair-feedback/setup.log
           # Round 3: provision pinned, smoke-tested specialists on the actual laptop.
           # Keep the tool root isolated from the installed LOTUS and record failures.
@@ -59,14 +65,22 @@ jobs:
             exit 1
           fi
           source "$LOTUS_SPECIALIST_ROOT/env.sh"
-          # GitHub runs each step in a fresh shell; persist all specialist paths
-          # for the regression gate and the real investigation steps.
+          # Adapters must invoke the same isolated Python interpreter that
+          # received LibCST, Tree-sitter, and Z3. PATH alone can resolve the
+          # system Python first on a persistent self-hosted runner.
+          export LOTUS_PYTHON="$LOTUS_SPECIALIST_ROOT/python/bin/python3"
+          export PATH="$LOTUS_SPECIALIST_ROOT/bin:$LOTUS_SPECIALIST_ROOT/python/bin:$GITHUB_WORKSPACE/.venv-static/bin:$PATH"
+          echo "LOTUS_PYTHON=$LOTUS_PYTHON" >> "$GITHUB_ENV"
           echo "$LOTUS_SPECIALIST_ROOT/bin" >> "$GITHUB_PATH"
           echo "$LOTUS_SPECIALIST_ROOT/python/bin" >> "$GITHUB_PATH"
+          "$LOTUS_PYTHON" -c 'import libcst, z3, tree_sitter; assert z3.Solver().check() == z3.sat'
+          command -v semgrep
+          # GitHub runs each step in a fresh shell; persist all specialist paths
+          # for the regression gate and the real investigation steps.
           echo "MYTHRIL_BIN=$MYTHRIL_BIN" >> "$GITHUB_ENV"
           echo "JOERN_HOME=$JOERN_HOME" >> "$GITHUB_ENV"
           echo "JAVAPARSER_JAR=$JAVAPARSER_JAR" >> "$GITHUB_ENV"
-          npx tsx -e 'import { detectAvailableAdapters } from "./packages/security-solver/src/deterministic"; const caps = detectAvailableAdapters(); console.log(JSON.stringify({ available: caps.filter(c => c.availableOnHost).map(c => c.name), unavailable: caps.filter(c => !c.availableOnHost).map(c => c.name), adapters: caps }, null, 2));' | tee data/repair-feedback/host-capabilities.json | tee -a data/repair-feedback/setup.log
+          npx tsx -e 'import { detectAvailableAdapters } from "./packages/security-solver/src/deterministic"; const caps = detectAvailableAdapters(); console.log(JSON.stringify({ available: caps.filter(c => c.availableOnHost).map(c => c.name), unavailable: caps.filter(c => !c.availableOnHost).map(c => c.name), adapters: caps }, null, 2)); const required = new Set(["semgrep", "libcst", "tree-sitter", "z3"]); const missing = caps.filter(c => required.has(c.id) && !c.availableOnHost).map(c => c.id); if (missing.length) { console.error("REQUIRED_ADAPTERS_UNAVAILABLE=" + missing.join(",")); process.exit(1); }' | tee data/repair-feedback/host-capabilities.json | tee -a data/repair-feedback/setup.log
 
           # Preserve the actual setup failure instead of reporting a fabricated test exit code.
           # The runner is a systemd service: do not assume the interactive shell's
@@ -112,6 +126,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           npx tsx scripts/test-deterministic-full-inventory.ts | tee data/repair-feedback/full-inventory-test.log
+          npx tsx scripts/test-real-dell-source-corpus.ts | tee data/repair-feedback/frozen-source-corpus.log
 
       - name: Run authorized real-world investigation
         id: hunt
@@ -119,6 +134,7 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p data/one-bounty data/repair-feedback
+          touch data/repair-feedback/hunt-start
           # GitHub's bash runner enables errexit before this script. Capture
           # an actual failed hunt instead of incorrectly labeling it SETUP_FAILED.
           set +e
@@ -166,6 +182,12 @@ jobs:
             echo "PR_LAPTOP_REAL_WORLD_UNVERIFIED: exit=$code. Inspect uploaded complete evidence." >&2
             exit 1
           fi
+          latest_index="$(find data/logs -name '*.analysis-candidates.json' -type f -newer data/repair-feedback/hunt-start -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+          if [[ -z "$latest_index" ]]; then
+            echo "PR_LAPTOP_ORIGINAL_INVENTORY_MISSING: investigation supplied no new source-index evidence" >&2
+            exit 1
+          fi
+          npx tsx scripts/test-real-dell-source-corpus.ts --current "$latest_index"
 
       - name: Open actionable repair ticket on failure
         if: always() && github.ref_name == 'main'
